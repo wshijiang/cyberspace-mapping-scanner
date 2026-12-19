@@ -71,6 +71,8 @@ max_favicon_bytes = 65536
 max_js_files = 10
 max_js_bytes = 524288
 max_body_bytes = 262144
+# Capture a single no-SNI TLS handshake default certificate on HTTPS endpoints for CDN detection.
+cdn_probe = true
 # user_agent = "Mozilla/5.0 (compatible; CyberspaceMappingScanner/1.0)"
 
 [dns]

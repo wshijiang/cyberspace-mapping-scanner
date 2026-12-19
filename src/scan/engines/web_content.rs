@@ -768,7 +768,97 @@ async fn enrich_assets(
         }
         result.insert("js_truncated".into(), json!(js_truncated));
     }
+    if web.cdn_probe
+        && base.scheme() == "https"
+        && let Some(host) = base.host_str()
+        && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+        && let Some(port) = base.port_or_known_default()
+        && let Some(cert) = probe_default_tls_cert(
+            ip,
+            port,
+            Duration::from_secs(web.fetch_timeout_seconds.clamp(1, 10)),
+            sem,
+            deadline,
+        )
+        .await
+    {
+        result.insert("tls_default_cert".into(), cert);
+    }
     (!result.is_empty()).then_some(Value::Object(result))
+}
+
+/// Perform a single TLS handshake WITHOUT SNI to capture the edge default certificate.
+async fn probe_default_tls_cert(
+    ip: IpAddr,
+    port: u16,
+    timeout: Duration,
+    sem: &Semaphore,
+    deadline: Instant,
+) -> Option<Value> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let budget = timeout.min(remaining);
+    let _permit = tokio::time::timeout(budget, sem.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let result = tokio::task::spawn_blocking(move || {
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use sha2::{Digest, Sha256};
+
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).ok()?;
+        builder.set_verify(SslVerifyMode::NONE);
+        let connector = builder.build();
+        let addr = SocketAddr::new(ip, port);
+        let stream = std::net::TcpStream::connect_timeout(&addr, budget).ok()?;
+        stream.set_read_timeout(Some(budget)).ok()?;
+        stream.set_write_timeout(Some(budget)).ok()?;
+        // Explicitly do NOT set SNI (`use_server_name_indication(false)`).
+        let mut cfg = connector.configure().ok()?;
+        cfg.set_use_server_name_indication(false);
+        cfg.set_verify_hostname(false);
+        let tls = cfg.connect("", stream).ok()?;
+        let cert = tls.ssl().peer_certificate()?;
+        let name_to_str = |name: &openssl::x509::X509NameRef| -> String {
+            name.entries()
+                .filter_map(|e| {
+                    let key = e.object().nid().short_name().ok()?;
+                    let val = String::from_utf8_lossy(e.data().as_slice());
+                    Some(format!("{key}={val}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let subject = name_to_str(cert.subject_name());
+        let issuer = name_to_str(cert.issuer_name());
+        let self_signed = subject == issuer && !subject.is_empty();
+        let mut san = Vec::new();
+        if let Some(names) = cert.subject_alt_names() {
+            for general in names.iter().take(64) {
+                if let Some(dns) = general.dnsname() {
+                    san.push(Value::String(dns.to_owned()));
+                } else if let Some(raw_ip) = general.ipaddress() {
+                    if let Ok(octets) = <[u8; 4]>::try_from(raw_ip) {
+                        san.push(Value::String(std::net::Ipv4Addr::from(octets).to_string()));
+                    } else if let Ok(octets) = <[u8; 16]>::try_from(raw_ip) {
+                        san.push(Value::String(std::net::Ipv6Addr::from(octets).to_string()));
+                    }
+                }
+            }
+        }
+        let der = cert.to_der().ok()?;
+        let sha256 = hex::encode(Sha256::digest(&der));
+        Some(json!({
+            "subject": subject,
+            "issuer": issuer,
+            "san": san,
+            "sha256": sha256,
+            "self_signed": self_signed,
+        }))
+    });
+    tokio::time::timeout(budget, result).await.ok()?.ok()?
 }
 
 fn web_assets_item(result: Value) -> Value {
@@ -1750,5 +1840,83 @@ mod tests {
         server.abort();
         assert_eq!(added, 0);
         assert!(!has_web_assets(&services[0]));
+    }
+
+    #[tokio::test]
+    async fn probes_default_tls_cert_without_sni() {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use openssl::x509::extension::SubjectAlternativeName;
+        use openssl::x509::{X509, X509NameBuilder};
+
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "edge.cdn.test").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("*.cloudflaressl.com")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&pkey).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        let acceptor = acceptor.build();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = acceptor.accept(stream);
+            }
+        });
+
+        let sem = Semaphore::new(2);
+        let got = probe_default_tls_cert(
+            addr.ip(),
+            addr.port(),
+            Duration::from_secs(3),
+            &sem,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("should capture default cert");
+        handle.join().ok();
+        assert_eq!(got["self_signed"], json!(true));
+        assert!(got["subject"].as_str().unwrap().contains("edge.cdn.test"));
+        assert_eq!(got["san"], json!(["*.cloudflaressl.com"]));
+        assert_eq!(got["sha256"].as_str().unwrap().len(), 64);
+
+        // Unreachable port returns None without panicking.
+        let closed = probe_default_tls_cert(
+            addr.ip(),
+            addr.port(),
+            Duration::from_millis(200),
+            &sem,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        assert!(closed.is_none());
     }
 }

@@ -58,6 +58,7 @@ service_detection.senders
 service_detection.server_rate_limit
 service_detection.strategy
 service_detection.target_timeout_seconds
+service_detection.web_content.cdn_probe
 service_detection.web_content.concurrency
 service_detection.web_content.enabled
 service_detection.web_content.fetch_timeout_seconds
