@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 static ECS_TX_ID: AtomicU16 = AtomicU16::new(1);
 
-use hickory_resolver::proto::op::{Edns, Message, MessageType, OpCode, Query};
+use hickory_resolver::proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -398,10 +398,13 @@ async fn query_with_ecs(
     let observed_at = chrono::Utc::now().timestamp_millis();
     let (response_code, authoritative, truncated, answers) = match result {
         Ok(Ok(msg)) => {
-            let rcode = msg.response_code.to_str().to_ascii_uppercase();
+            let rcode = canonical_response_code(msg.response_code);
             let ans = msg
                 .answers
                 .iter()
+                .filter(|record| {
+                    crate::types::is_supported_dns_record_type(&record.record_type().to_string())
+                })
                 .map(|record| answer_from_rdata(record.record_type(), &record.data, record.ttl))
                 .collect();
             (rcode, msg.authoritative, msg.truncation, ans)
@@ -461,6 +464,19 @@ fn answer_from_rdata(record_type: RecordType, data: &RData, ttl: u32) -> DnsAnsw
         _ => {}
     }
     answer
+}
+
+fn canonical_response_code(code: ResponseCode) -> String {
+    match code {
+        ResponseCode::NoError => "NOERROR",
+        ResponseCode::NXDomain => "NXDOMAIN",
+        ResponseCode::ServFail => "SERVFAIL",
+        ResponseCode::Refused => "REFUSED",
+        ResponseCode::FormErr => "FORMERR",
+        ResponseCode::NotImp => "NOTIMP",
+        _ => "SERVFAIL",
+    }
+    .into()
 }
 
 fn response_code(error: &str) -> String {
@@ -622,5 +638,13 @@ mod tests {
                 matches!(opt, EdnsOption::Subnet(cs) if cs.source_prefix() == 48)
             })
         );
+
+        assert_eq!(canonical_response_code(ResponseCode::NoError), "NOERROR");
+        assert_eq!(canonical_response_code(ResponseCode::NXDomain), "NXDOMAIN");
+        assert_eq!(canonical_response_code(ResponseCode::ServFail), "SERVFAIL");
+        assert_eq!(canonical_response_code(ResponseCode::FormErr), "FORMERR");
+        assert_eq!(canonical_response_code(ResponseCode::Refused), "REFUSED");
+        assert_eq!(canonical_response_code(ResponseCode::NotImp), "NOTIMP");
+        assert_eq!(canonical_response_code(ResponseCode::BADVERS), "SERVFAIL");
     }
 }
