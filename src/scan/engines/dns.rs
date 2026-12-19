@@ -278,10 +278,14 @@ fn build_ecs_query_bytes(
     record_type: RecordType,
     subnet: IpNet,
 ) -> Result<Vec<u8>, String> {
-    let fqdn = if domain.ends_with('.') {
-        domain.to_owned()
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Err("DNS domain must not be empty".to_owned());
+    }
+    let fqdn = if trimmed.ends_with('.') {
+        trimmed.to_owned()
     } else {
-        format!("{domain}.")
+        format!("{trimmed}.")
     };
     let name = Name::from_utf8(&fqdn).map_err(|e| format!("invalid DNS name '{domain}': {e}"))?;
     let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
@@ -646,5 +650,20 @@ mod tests {
         assert_eq!(canonical_response_code(ResponseCode::Refused), "REFUSED");
         assert_eq!(canonical_response_code(ResponseCode::NotImp), "NOTIMP");
         assert_eq!(canonical_response_code(ResponseCode::BADVERS), "SERVFAIL");
+
+        // Empty and special-character domain inputs must fail cleanly instead of panicking.
+        for bad in [
+            "",
+            "   ",
+            "\0.example.com",
+            "a\nb.example.com",
+            "bad space.example.com",
+            "..",
+        ] {
+            let _ = build_ecs_query_bytes(1, bad, RecordType::A, v4_net);
+        }
+        assert!(build_ecs_query_bytes(1, "", RecordType::A, v4_net).is_err());
+        assert!(build_ecs_query_bytes(1, "   ", RecordType::A, v4_net).is_err());
+        assert!(build_ecs_query_bytes(1, "a..example.com", RecordType::A, v4_net).is_err());
     }
 }
