@@ -1,12 +1,22 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
-use std::{collections::BTreeSet, net::IpAddr};
 
-use hickory_resolver::proto::rr::{RData, RecordType};
+static ECS_TX_ID: AtomicU16 = AtomicU16::new(1);
+
+use hickory_resolver::proto::op::{Edns, Message, MessageType, OpCode, Query};
+use hickory_resolver::proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_resolver::{
     TokioResolver,
     config::{ConnectionConfig, NameServerConfig, ResolverConfig},
 };
+use ipnet::IpNet;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::error::ScannerError;
 use crate::scan::{DnsAnswer, DnsObservation, DnsQuestion};
@@ -26,6 +36,13 @@ pub(crate) async fn run(
     cancel_requested: &AtomicBool,
 ) -> Result<Option<DnsLookupResult>, ScannerError> {
     let resolver_configs = resolver_configs(resolvers)?;
+    let client_subnets: Vec<IpNet> = config
+        .client_subnets
+        .iter()
+        .take(8)
+        .filter_map(|raw| IpNet::from_str(raw.trim()).ok())
+        .map(|net| net.trunc())
+        .collect();
     let mut queries = tokio::task::JoinSet::new();
     let mut observations = Vec::new();
     for domain in target
@@ -39,23 +56,47 @@ pub(crate) async fn run(
                 if cancel_requested.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                let dns_resolver = resolver.resolver.clone();
-                let resolver_metadata = resolver.metadata.clone();
-                let domain = domain.to_owned();
                 let record_type = parse_record_type(record_type)?;
                 let timeout_seconds = config.query_timeout_seconds;
-                queries.spawn(async move {
-                    query(
-                        &dns_resolver,
-                        &domain,
-                        record_type,
-                        timeout_seconds,
-                        resolver_metadata.as_ref(),
-                    )
-                    .await
-                });
-                if queries.len() >= MAX_CONCURRENT_QUERIES {
-                    collect_query(&mut queries, &mut observations).await?;
+                if !client_subnets.is_empty() && resolver.metadata.is_some() {
+                    for &subnet in &client_subnets {
+                        if cancel_requested.load(Ordering::Relaxed) {
+                            queries.abort_all();
+                            return Ok(None);
+                        }
+                        let resolver_metadata = resolver.metadata.clone().expect("checked is_some");
+                        let domain = domain.to_owned();
+                        queries.spawn(async move {
+                            query_with_ecs(
+                                &domain,
+                                record_type,
+                                timeout_seconds,
+                                &resolver_metadata,
+                                subnet,
+                            )
+                            .await
+                        });
+                        if queries.len() >= MAX_CONCURRENT_QUERIES {
+                            collect_query(&mut queries, &mut observations).await?;
+                        }
+                    }
+                } else {
+                    let dns_resolver = resolver.resolver.clone();
+                    let resolver_metadata = resolver.metadata.clone();
+                    let domain = domain.to_owned();
+                    queries.spawn(async move {
+                        query(
+                            &dns_resolver,
+                            &domain,
+                            record_type,
+                            timeout_seconds,
+                            resolver_metadata.as_ref(),
+                        )
+                        .await
+                    });
+                    if queries.len() >= MAX_CONCURRENT_QUERIES {
+                        collect_query(&mut queries, &mut observations).await?;
+                    }
                 }
             }
         }
@@ -71,11 +112,13 @@ pub(crate) async fn run(
         (
             left.question.name.as_str(),
             left.resolver_id.as_deref().unwrap_or("system"),
+            left.client_subnet.as_deref().unwrap_or(""),
             left.question.record_type.as_str(),
         )
             .cmp(&(
                 right.question.name.as_str(),
                 right.resolver_id.as_deref().unwrap_or("system"),
+                right.client_subnet.as_deref().unwrap_or(""),
                 right.question.record_type.as_str(),
             ))
     });
@@ -224,6 +267,168 @@ async fn query(
         resolver_transport: Some(
             resolver_metadata.map_or_else(|| "system".into(), |item| item.transport.clone()),
         ),
+        client_subnet: None,
+        latency_ms: Some(elapsed),
+    }
+}
+
+fn build_ecs_query_bytes(
+    tx_id: u16,
+    domain: &str,
+    record_type: RecordType,
+    subnet: IpNet,
+) -> Result<Vec<u8>, String> {
+    let fqdn = if domain.ends_with('.') {
+        domain.to_owned()
+    } else {
+        format!("{domain}.")
+    };
+    let name = Name::from_utf8(&fqdn).map_err(|e| format!("invalid DNS name '{domain}': {e}"))?;
+    let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(name, record_type));
+
+    let prefix_len = match subnet {
+        IpNet::V4(v4) => v4.prefix_len().min(24),
+        IpNet::V6(v6) => v6.prefix_len().min(64),
+    };
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    edns.options_mut()
+        .insert(EdnsOption::Subnet(ClientSubnet::new(
+            subnet.network(),
+            prefix_len,
+            0,
+        )));
+    msg.set_edns(edns);
+    msg.to_bytes()
+        .map_err(|e| format!("failed to encode ECS DNS query: {e}"))
+}
+
+async fn exchange_udp(addr: SocketAddr, wire: &[u8]) -> Result<Vec<u8>, String> {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("udp bind failed: {e}"))?;
+    socket
+        .connect(addr)
+        .await
+        .map_err(|e| format!("udp connect failed: {e}"))?;
+    socket
+        .send(wire)
+        .await
+        .map_err(|e| format!("udp send failed: {e}"))?;
+    let mut buf = vec![0u8; 4096];
+    let n = socket
+        .recv(&mut buf)
+        .await
+        .map_err(|e| format!("udp recv failed: {e}"))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+async fn exchange_tcp(addr: SocketAddr, wire: &[u8]) -> Result<Vec<u8>, String> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("tcp connect failed: {e}"))?;
+    let len = u16::try_from(wire.len()).map_err(|_| "DNS query too large".to_owned())?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| format!("tcp write len failed: {e}"))?;
+    stream
+        .write_all(wire)
+        .await
+        .map_err(|e| format!("tcp write body failed: {e}"))?;
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| format!("tcp read len failed: {e}"))?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; resp_len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("tcp read body failed: {e}"))?;
+    Ok(buf)
+}
+
+async fn query_with_ecs(
+    domain: &str,
+    record_type: RecordType,
+    timeout_seconds: u64,
+    resolver_metadata: &DnsResolver,
+    subnet: IpNet,
+) -> DnsObservation {
+    let started = Instant::now();
+    let tx_id = ECS_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let io_future = async {
+        let ip = resolver_metadata
+            .ip
+            .parse::<IpAddr>()
+            .map_err(|e| format!("invalid resolver ip: {e}"))?;
+        let addr = SocketAddr::new(ip, resolver_metadata.port);
+        let wire = build_ecs_query_bytes(tx_id, domain, record_type, subnet)?;
+        let raw = if resolver_metadata.transport == "tcp" {
+            exchange_tcp(addr, &wire).await?
+        } else {
+            let udp_raw = exchange_udp(addr, &wire).await?;
+            let decoded = Message::from_bytes(&udp_raw)
+                .map_err(|e| format!("failed to decode UDP DNS response: {e}"))?;
+            if decoded.truncation {
+                exchange_tcp(addr, &wire).await?
+            } else {
+                udp_raw
+            }
+        };
+        let msg =
+            Message::from_bytes(&raw).map_err(|e| format!("failed to decode DNS response: {e}"))?;
+        if msg.id != tx_id {
+            return Err("DNS response transaction id mismatch".to_owned());
+        }
+        Ok::<Message, String>(msg)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(timeout_seconds), io_future).await;
+    let elapsed = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    let observed_at = chrono::Utc::now().timestamp_millis();
+    let (response_code, authoritative, truncated, answers) = match result {
+        Ok(Ok(msg)) => {
+            let rcode = msg.response_code.to_str().to_ascii_uppercase();
+            let ans = msg
+                .answers
+                .iter()
+                .map(|record| answer_from_rdata(record.record_type(), &record.data, record.ttl))
+                .collect();
+            (rcode, msg.authoritative, msg.truncation, ans)
+        }
+        Ok(Err(error)) => (response_code(&error), false, false, Vec::new()),
+        Err(_) => ("TIMEOUT".into(), false, false, Vec::new()),
+    };
+    DnsObservation {
+        observed_at,
+        question: DnsQuestion {
+            name: domain.into(),
+            record_type: record_type.to_string(),
+            class: "IN".into(),
+        },
+        response_code,
+        authoritative,
+        truncated,
+        dnssec_authenticated: false,
+        answers,
+        authority: Vec::new(),
+        additional: Vec::new(),
+        resolver_ip: Some(resolver_metadata.ip.clone()),
+        resolver_id: Some(resolver_metadata.id.clone()),
+        resolver_label: Some(resolver_metadata.label.clone()),
+        resolver_port: Some(resolver_metadata.port),
+        resolver_transport: Some(resolver_metadata.transport.clone()),
+        client_subnet: Some(subnet.to_string()),
         latency_ms: Some(elapsed),
     }
 }
@@ -388,5 +593,34 @@ mod tests {
             assert_eq!(result.resolver_id.as_deref(), Some("local"));
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn builds_and_decodes_rfc7871_ecs_queries_for_v4_and_v6() {
+        let v4_net: IpNet = "114.114.114.0/24".parse().unwrap();
+        let v4_wire = build_ecs_query_bytes(0x1234, "cdn.example.com", RecordType::A, v4_net)
+            .expect("encode v4 ecs");
+        let v4_msg = Message::from_bytes(&v4_wire).expect("decode v4 ecs");
+        assert_eq!(v4_msg.id, 0x1234);
+        assert!(v4_msg.recursion_desired);
+        let edns = v4_msg.edns.as_ref().expect("edns present");
+        let has_subnet = edns
+            .options()
+            .as_ref()
+            .iter()
+            .any(|(_, opt)| matches!(opt, EdnsOption::Subnet(cs) if cs.source_prefix() == 24));
+        assert!(has_subnet, "expected RFC 7871 ClientSubnet option");
+
+        let v6_net: IpNet = "2001:db8:abcd::/48".parse().unwrap();
+        let v6_wire = build_ecs_query_bytes(0x5678, "cdn.example.com", RecordType::AAAA, v6_net)
+            .expect("encode v6 ecs");
+        let v6_msg = Message::from_bytes(&v6_wire).expect("decode v6 ecs");
+        assert_eq!(v6_msg.id, 0x5678);
+        let edns6 = v6_msg.edns.as_ref().expect("edns6 present");
+        assert!(
+            edns6.options().as_ref().iter().any(|(_, opt)| {
+                matches!(opt, EdnsOption::Subnet(cs) if cs.source_prefix() == 48)
+            })
+        );
     }
 }

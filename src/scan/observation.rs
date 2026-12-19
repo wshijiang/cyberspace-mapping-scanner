@@ -82,6 +82,8 @@ pub(crate) struct DnsObservation {
     #[serde(default)]
     pub(crate) resolver_port: Option<u16>,
     pub(crate) resolver_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_subnet: Option<String>,
     pub(crate) latency_ms: Option<u32>,
 }
 

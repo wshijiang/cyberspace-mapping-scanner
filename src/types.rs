@@ -269,7 +269,7 @@ impl AssignedTask {
         if self.scan_plan.as_ref().is_some_and(|plan| {
             matches!(
                 plan.profile.as_str(),
-                "dns_records" | "dns_ports" | "dns_full" | "dns_enum"
+                "dns_records" | "dns_cdn_probe" | "dns_ports" | "dns_full" | "dns_enum"
             )
         }) {
             return 0;
@@ -293,7 +293,7 @@ impl AssignedTask {
         if self.scan_plan.as_ref().is_some_and(|plan| {
             matches!(
                 plan.profile.as_str(),
-                "dns_records" | "dns_ports" | "dns_full" | "dns_enum"
+                "dns_records" | "dns_cdn_probe" | "dns_ports" | "dns_full" | "dns_enum"
             )
         }) {
             if self.task_target.is_empty()
@@ -717,6 +717,8 @@ pub(crate) struct DnsConfig {
     pub(crate) enabled: bool,
     pub(crate) record_types: Vec<String>,
     pub(crate) query_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) client_subnets: Vec<String>,
 }
 
 impl Default for DnsConfig {
@@ -725,6 +727,7 @@ impl Default for DnsConfig {
             enabled: true,
             record_types: DNS_RECORD_TYPES.iter().map(ToString::to_string).collect(),
             query_timeout_seconds: 5,
+            client_subnets: Vec::new(),
         }
     }
 }

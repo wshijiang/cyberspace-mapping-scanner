@@ -61,6 +61,9 @@ pub(crate) struct ScanPlan {
     /// Absent on older servers and older plans: the runtime configuration decides.
     #[serde(default)]
     pub(crate) web_content: Option<WebContentOverride>,
+    /// Optional EDNS Client Subnets (<= 8 CIDRs) for multi-view DNS CDN probing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dns_client_subnets: Vec<String>,
     pub(crate) version: u16,
     pub(crate) profile: String,
     pub(crate) stages: Vec<ScanStageSpec>,
@@ -134,7 +137,7 @@ impl ScanCapabilities {
             stages.push("service_detection");
         }
         if dns.enabled {
-            profiles.extend(["dns_records", "dns_ports", "dns_full"]);
+            profiles.extend(["dns_records", "dns_cdn_probe", "dns_ports", "dns_full"]);
             stages.push("dns_lookup");
         }
         if nuclei.enabled {
@@ -195,6 +198,7 @@ impl ScanPlan {
             tcp_services: Vec::new(),
             udp_inventory: None,
             web_content: None,
+            dns_client_subnets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "legacy".into(),
             stages,
@@ -332,6 +336,7 @@ impl ScanPlan {
                 | "service_inventory"
                 | "vulnerability_scan"
                 | "dns_records"
+                | "dns_cdn_probe"
                 | "dns_ports"
                 | "dns_full"
         ) {
@@ -363,14 +368,18 @@ impl ScanPlan {
         if self.stages.is_empty()
             || (matches!(
                 self.profile.as_str(),
-                "dns_records" | "dns_ports" | "dns_full"
+                "dns_records" | "dns_cdn_probe" | "dns_ports" | "dns_full"
             ) && (dns_lookup_count != 1
-                || port_discovery_count != usize::from(self.profile != "dns_records")
+                || port_discovery_count
+                    != usize::from(!matches!(
+                        self.profile.as_str(),
+                        "dns_records" | "dns_cdn_probe"
+                    ))
                 || service_detection_count != 0
                 || vulnerability_count != 0))
             || (!matches!(
                 self.profile.as_str(),
-                "dns_records" | "dns_ports" | "dns_full"
+                "dns_records" | "dns_cdn_probe" | "dns_ports" | "dns_full"
             ) && (self.stages[0].kind != ScanStageKind::PortDiscovery
                 || port_discovery_count != 1
                 || service_detection_count > 1
@@ -408,11 +417,17 @@ impl ScanPlan {
                     "vulnerability_scan requires port discovery, optional service detection, and required vulnerability detection".into(),
                 ));
             }
-            "dns_records"
+            "dns_records" | "dns_cdn_probe"
                 if self.stages.len() != 1 || self.stages[0].kind != ScanStageKind::DnsLookup =>
             {
+                return Err(ScannerError::Scan(format!(
+                    "{} profile requires only dns_lookup",
+                    self.profile
+                )));
+            }
+            "dns_cdn_probe" if self.dns_client_subnets.len() > 8 => {
                 return Err(ScannerError::Scan(
-                    "dns_records profile requires only dns_lookup".into(),
+                    "dns_cdn_probe allows at most 8 dns_client_subnets".into(),
                 ));
             }
             "dns_ports" | "dns_full"
@@ -537,6 +552,7 @@ mod tests {
             service_probe_options: Default::default(),
             required_services: Vec::new(),
             web_content: None,
+            dns_client_subnets: Vec::new(),
             version: 2,
             profile: "port_only".into(),
             stages: vec![],

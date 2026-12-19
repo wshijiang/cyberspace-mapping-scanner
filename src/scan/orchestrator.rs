@@ -247,7 +247,14 @@ pub(crate) async fn run_scan(
                 });
             }
             ScanStageKind::DnsLookup => {
-                match run_dns(&mut config, target, cancel_requested)
+                let mut effective_dns = config.dns.clone();
+                if !plan.dns_client_subnets.is_empty() {
+                    effective_dns.client_subnets = plan.dns_client_subnets.clone();
+                }
+                if plan.profile == "dns_cdn_probe" {
+                    effective_dns.record_types = vec!["A".into(), "AAAA".into()];
+                }
+                match run_dns(&mut config, &effective_dns, target, cancel_requested)
                     .await
                     .map_err(|source| {
                         ScannerError::engine_stage("dns", "dns_lookup", "dns_lookup_failed", source)
@@ -392,6 +399,17 @@ async fn module_stage(
     input: Vec<ScanObservation>,
     cancel: &AtomicBool,
 ) -> Result<crate::modules::host::StageResult, ScannerError> {
+    module_stage_with_dns(config, None, stage, target, input, cancel).await
+}
+
+async fn module_stage_with_dns(
+    config: &mut ScanRuntimeConfig<'_>,
+    dns_override: Option<&DnsConfig>,
+    stage: ScanStageKind,
+    target: &TargetParams,
+    input: Vec<ScanObservation>,
+    cancel: &AtomicBool,
+) -> Result<crate::modules::host::StageResult, ScannerError> {
     let environment = config
         .environment
         .ok_or_else(|| ScannerError::Scan("module environment missing".into()))?;
@@ -412,7 +430,7 @@ async fn module_stage(
             .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
         masscan: config.masscan.clone(),
         service: config.service_detection.clone(),
-        dns: config.dns.clone(),
+        dns: dns_override.unwrap_or(config.dns).clone(),
         nuclei: config.nuclei.clone(),
         resolvers: config.dns_resolvers.to_vec(),
         checkpoint: if stage == ScanStageKind::ServiceDetection {
@@ -621,13 +639,22 @@ async fn run_services(
 }
 async fn run_dns(
     config: &mut ScanRuntimeConfig<'_>,
+    dns_cfg: &DnsConfig,
     target: &TargetParams,
     cancel: &AtomicBool,
 ) -> Result<Option<dns::DnsLookupResult>, ScannerError> {
     if config.environment.is_none() {
-        return dns::run(config.dns, target, config.dns_resolvers, cancel).await;
+        return dns::run(dns_cfg, target, config.dns_resolvers, cancel).await;
     }
-    let result = module_stage(config, ScanStageKind::DnsLookup, target, Vec::new(), cancel).await?;
+    let result = module_stage_with_dns(
+        config,
+        Some(dns_cfg),
+        ScanStageKind::DnsLookup,
+        target,
+        Vec::new(),
+        cancel,
+    )
+    .await?;
     use crate::modules::protocol::Outcome;
     if result.outcome == Outcome::Cancelled {
         return Ok(None);
@@ -1019,6 +1046,7 @@ done
             service_probe_options: Default::default(),
             required_services: Vec::new(),
             web_content: None,
+            dns_client_subnets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "port_only".into(),
             stages: vec![ScanStageSpec {
@@ -1077,6 +1105,7 @@ done
             service_probe_options: Default::default(),
             required_services: Vec::new(),
             web_content: None,
+            dns_client_subnets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "vulnerability_scan".into(),
             stages: vec![
@@ -1150,6 +1179,7 @@ done
             service_probe_options: Default::default(),
             required_services: Vec::new(),
             web_content: None,
+            dns_client_subnets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "dns_ports".into(),
             stages: vec![
