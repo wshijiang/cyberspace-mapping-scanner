@@ -36,12 +36,14 @@ pub(crate) async fn run(
     cancel_requested: &AtomicBool,
 ) -> Result<Option<DnsLookupResult>, ScannerError> {
     let resolver_configs = resolver_configs(resolvers)?;
+    let mut seen_subnets = BTreeSet::new();
     let client_subnets: Vec<IpNet> = config
         .client_subnets
         .iter()
         .take(8)
         .filter_map(|raw| IpNet::from_str(raw.trim()).ok())
-        .map(|net| net.trunc())
+        .filter_map(normalize_ecs_subnet)
+        .filter(|net| seen_subnets.insert(*net))
         .collect();
     let mut queries = tokio::task::JoinSet::new();
     let mut observations = Vec::new();
@@ -272,6 +274,14 @@ async fn query(
     }
 }
 
+fn normalize_ecs_subnet(subnet: IpNet) -> Option<IpNet> {
+    let max_prefix = if subnet.addr().is_ipv4() { 24 } else { 64 };
+    let prefix = subnet.prefix_len().min(max_prefix);
+    IpNet::new(subnet.addr(), prefix)
+        .ok()
+        .map(|net| net.trunc())
+}
+
 fn build_ecs_query_bytes(
     tx_id: u16,
     domain: &str,
@@ -292,16 +302,12 @@ fn build_ecs_query_bytes(
     msg.metadata.recursion_desired = true;
     msg.add_query(Query::query(name, record_type));
 
-    let prefix_len = match subnet {
-        IpNet::V4(v4) => v4.prefix_len().min(24),
-        IpNet::V6(v6) => v6.prefix_len().min(64),
-    };
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
     edns.options_mut()
         .insert(EdnsOption::Subnet(ClientSubnet::new(
             subnet.network(),
-            prefix_len,
+            subnet.prefix_len(),
             0,
         )));
     msg.set_edns(edns);
@@ -613,6 +619,85 @@ mod tests {
             assert_eq!(result.resolver_id.as_deref(), Some("local"));
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ecs_normalizes_and_deduplicates_wire_and_observation_subnets() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let metadata = DnsResolver {
+            id: "local".into(),
+            label: "Local fixture".into(),
+            ip: "127.0.0.1".into(),
+            port: socket.local_addr().unwrap().port(),
+            transport: "udp".into(),
+        };
+        let server = tokio::spawn(async move {
+            let mut seen = BTreeSet::new();
+            let mut buf = [0; 2048];
+            for _ in 0..2 {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let edns = request.edns.as_ref().unwrap();
+                let subnet = edns
+                    .options()
+                    .as_ref()
+                    .iter()
+                    .find_map(|(_, option)| match option {
+                        EdnsOption::Subnet(subnet) => Some((subnet.addr(), subnet.source_prefix())),
+                        _ => None,
+                    })
+                    .unwrap();
+                seen.insert(IpNet::new(subnet.0, subnet.1).unwrap().to_string());
+                let mut response = Message::new(request.id, MessageType::Response, OpCode::Query);
+                response.queries = request.queries;
+                socket
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+        let config = DnsConfig {
+            record_types: vec!["A".into()],
+            query_timeout_seconds: 2,
+            client_subnets: [
+                "192.0.2.123/32",
+                "192.0.2.240/28",
+                "2001:db8:abcd:1234::a/128",
+                "2001:db8:abcd:1234::b/96",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..DnsConfig::default()
+        };
+        let target = TargetParams {
+            ip: "probe.example".into(),
+            port: String::new(),
+            rate: 1,
+            address_family: "ipv4".into(),
+        };
+        let result = run(&config, &target, &[metadata], &AtomicBool::new(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.observations.len(), 2);
+        let reported: BTreeSet<String> = result
+            .observations
+            .into_iter()
+            .map(|entry| {
+                assert_eq!(entry.response_code, "NOERROR");
+                entry.client_subnet.unwrap()
+            })
+            .collect();
+        let sent = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sent,
+            BTreeSet::from(["192.0.2.0/24".into(), "2001:db8:abcd:1234::/64".into()])
+        );
+        assert_eq!(reported, sent);
     }
 
     #[test]
