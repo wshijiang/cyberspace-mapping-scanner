@@ -120,6 +120,31 @@ impl ActiveTask {
         }
     }
 
+    async fn apply_heartbeat_lease(&self, lease: HeartbeatLease) {
+        match lease.status.as_str() {
+            "renewed" if self.get().await == Some(lease.task_id) => {
+                self.renew_lease(lease.ttl_ms).await;
+            }
+            "held" if self.get().await == Some(lease.task_id) => {
+                self.renew_lease(lease.ttl_ms).await;
+                tracing::info!(
+                    task_id = %lease.task_id,
+                    grace_ttl_ms = lease.ttl_ms,
+                    "active task lease frozen for maintenance result upload"
+                );
+            }
+            // The final upload still needs its own receipt. Keep its existing deadline.
+            "completed" => {
+                tracing::debug!(task_id = %lease.task_id, "task already completed on the server")
+            }
+            "lost" => {
+                self.request_lease_lost_from(lease.task_id, "server_reported_lost")
+                    .await;
+            }
+            status => tracing::warn!(%status, task_id = %lease.task_id, "unknown lease status"),
+        }
+    }
+
     pub(crate) async fn lease_safety_expired(&self, safety_margin: Duration) -> bool {
         self.lease_deadline
             .read()
@@ -585,25 +610,7 @@ impl HeartbeatClient {
             diagnostics.dispatch(response.diagnostic_requests, response.diagnostics_enabled);
         }
         if let Some(lease) = response.lease {
-            match lease.status.as_str() {
-                "renewed" if active.get().await == Some(lease.task_id) => {
-                    active.renew_lease(lease.ttl_ms).await;
-                }
-                "held" if active.get().await == Some(lease.task_id) => {
-                    active.renew_lease(lease.ttl_ms).await;
-                    tracing::info!(
-                        task_id = %lease.task_id,
-                        grace_ttl_ms = lease.ttl_ms,
-                        "active task lease frozen for maintenance result upload"
-                    );
-                }
-                "lost" => {
-                    active
-                        .request_lease_lost_from(lease.task_id, "server_reported_lost")
-                        .await
-                }
-                status => tracing::warn!(%status, task_id = %lease.task_id, "unknown lease status"),
-            }
+            active.apply_heartbeat_lease(lease).await;
         } else if active.get().await.is_some() {
             // Compatibility with servers that renew leases but predate the
             // explicit lease response object.
@@ -742,6 +749,46 @@ mod tests {
             !active
                 .lease_safety_expired(tokio::time::Duration::from_secs(10))
                 .await
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_heartbeat_leaves_upload_waiting_for_its_receipt() {
+        let active = ActiveTask::default();
+        let task_id = Uuid::now_v7();
+        active.set(task_id, 90_000).await;
+        let margin = Duration::from_secs(10);
+        let monitor = active.clone();
+        let waiter =
+            tokio::spawn(async move { monitor.wait_for_lease_loss(task_id, margin).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(40)).await;
+
+        let response: HeartbeatResponse = serde_json::from_value(serde_json::json!({
+            "lease": {"task_id": task_id, "status": "completed", "expires_at_ms": null, "ttl_ms": 0}
+        }))
+        .unwrap();
+        active.apply_heartbeat_lease(response.lease.unwrap()).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        assert_eq!(active.cancellation_reason(), None);
+        assert_eq!(
+            active.lease_safety_remaining(margin).await,
+            Some(Duration::from_secs(40))
+        );
+
+        active
+            .apply_heartbeat_lease(HeartbeatLease {
+                task_id,
+                status: "lost".to_owned(),
+                expires_at_ms: None,
+                ttl_ms: 90_000,
+            })
+            .await;
+        waiter.await.unwrap();
+        assert_eq!(
+            active.cancellation_reason(),
+            Some(TaskCancellationReason::LeaseLost)
         );
     }
 
