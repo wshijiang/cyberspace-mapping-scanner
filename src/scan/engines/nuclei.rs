@@ -115,9 +115,18 @@ pub(crate) async fn run(
     cancel_requested: &AtomicBool,
 ) -> Result<EngineOutcome, ScannerError> {
     let started_at = Instant::now();
+    let batches = build_batches(ports, services, config.port_fallback);
+    tracing::info!(
+        event = "VulnerabilityScanPlanned",
+        batch_count = batches.len(),
+        port_count = ports.len(),
+        service_count = services.len(),
+        port_fallback = config.port_fallback,
+        "planned targeted nuclei vulnerability batches"
+    );
     let mut findings = Vec::new();
     let mut seen = BTreeSet::new();
-    for (selection, targets) in build_batches(ports, services, config.port_fallback) {
+    for (selection, targets) in batches {
         if cancel_requested.load(Ordering::Relaxed) {
             return Ok(EngineOutcome::Cancelled);
         }
@@ -152,21 +161,10 @@ pub(crate) async fn run(
     Ok(EngineOutcome::Completed(findings))
 }
 
-// -severity would exclude the informational templates required to initialize -as.
-// Permit fingerprint templates during execution, but retain only configured severities.
-fn web_template_condition(severities: &[String]) -> String {
-    let mut clauses = vec![
-        "contains(tags, 'tech')".to_owned(),
-        "contains(tags, 'detect')".to_owned(),
-        "contains(tags, 'favicon')".to_owned(),
-    ];
-    // Use fixed tokens even if this helper is called with unvalidated configuration.
-    for severity in ["info", "low", "medium", "high", "critical"] {
-        if severities.iter().any(|value| value == severity) {
-            clauses.push(format!("severity == '{severity}'"));
-        }
-    }
-    clauses.join(" || ")
+fn is_no_templates_error(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("no templates provided for scan")
 }
 
 async fn run_batch(
@@ -177,6 +175,7 @@ async fn run_batch(
     started_at: Instant,
     previous_findings: usize,
 ) -> Result<EngineOutcome, ScannerError> {
+    let batch_started_at = Instant::now();
     if started_at.elapsed() >= Duration::from_secs(config.max_runtime_seconds) {
         return Err(ScannerError::Scan(
             "nuclei stage runtime limit exceeded".into(),
@@ -193,13 +192,7 @@ async fn run_batch(
 
     let mut command = Command::new(&config.path);
     command.args(selection.args());
-    if matches!(selection, Selection::Web) {
-        command
-            .arg("-template-condition")
-            .arg(web_template_condition(&config.severities));
-    } else {
-        command.arg("-severity").arg(config.severities.join(","));
-    }
+    command.arg("-severity").arg(config.severities.join(","));
     // Automatic scan also searches the active template root, not just -templates.
     // Set both so a curated template directory remains the only source.
     command.env("NUCLEI_TEMPLATES_DIR", &config.templates_path);
@@ -364,6 +357,19 @@ async fn run_batch(
         let stderr_output = finish_stderr(stderr_handle).await;
         let _ = tokio::fs::remove_file(&target_path).await;
         if !status.success() {
+            if findings.is_empty()
+                && invalid_lines == 0
+                && is_no_templates_error(&stderr_output.text)
+            {
+                tracing::info!(
+                    event = "NucleiBatchNoTemplates",
+                    selection = ?selection,
+                    target_count = targets.len(),
+                    batch_elapsed_ms = batch_started_at.elapsed().as_millis(),
+                    "nuclei batch matched no templates under current filters; skipped"
+                );
+                return Ok(EngineOutcome::Completed(Vec::new()));
+            }
             let detail = if stderr_output.text.trim().is_empty() {
                 "nuclei produced no stderr output"
             } else {
@@ -400,6 +406,9 @@ async fn run_batch(
         }
         tracing::info!(
             event = "VulnerabilityScanCompleted",
+            selection = ?selection,
+            target_count = targets.len(),
+            batch_elapsed_ms = batch_started_at.elapsed().as_millis(),
             elapsed_ms = started_at.elapsed().as_millis(),
             finding_count = findings.len(),
             "nuclei vulnerability scan completed"
@@ -595,28 +604,22 @@ async fn finish_stderr(handle: JoinHandle<StderrCapture>) -> StderrCapture {
 mod tests {
     use super::*;
 
-    #[test]
-    fn web_filter_preserves_detection_and_restricts_vulnerability_severity() {
-        assert_eq!(
-            web_template_condition(&["high".into()]),
-            "contains(tags, 'tech') || contains(tags, 'detect') || contains(tags, 'favicon') || severity == 'high'"
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn web_batch_uses_automatic_scan_and_discards_fingerprint_findings() {
+    async fn web_auto_batch_uses_automatic_scan_with_severity_filter_and_no_template_condition() {
         let (dir, config) = fake_engine(
             r#"
 [ "$1" = "-as" ] || exit 10
-for arg in "$@"; do [ "$arg" != "-severity" ] || exit 11; done
+[ "$2" = "-pt" ] && [ "$3" = "http" ] || exit 11
+[ "$4" = "-severity" ] && [ "$5" = "medium,high,critical" ] || exit 12
+for arg in "$@"; do [ "$arg" != "-template-condition" ] || exit 13; done
 printf '%s\n' '{"template-id":"tech","info":{"name":"tech","severity":"info"},"matched-at":"http://192.0.2.1:80","type":"http"}'
 printf '%s\n' '{"template-id":"vuln","info":{"name":"vuln","severity":"high"},"matched-at":"http://192.0.2.1:80","type":"http"}'
 "#,
         );
         let outcome = run_batch(
             &config,
-            &Selection::Web,
+            &Selection::WebAuto,
             &["http://192.0.2.1:80".into()],
             &AtomicBool::new(false),
             Instant::now(),
@@ -629,6 +632,86 @@ printf '%s\n' '{"template-id":"vuln","info":{"name":"vuln","severity":"high"},"m
         };
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].template_id, "vuln");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_tag_batch_uses_targeted_tag_without_automatic_scan() {
+        let (dir, config) = fake_engine(
+            r#"
+[ "$1" = "-tags" ] && [ "$2" = "nginx" ] || exit 10
+[ "$3" = "-pt" ] && [ "$4" = "http" ] || exit 11
+[ "$5" = "-severity" ] || exit 12
+for arg in "$@"; do [ "$arg" != "-as" ] || exit 13; done
+printf '%s\n' '{"template-id":"nginx-cve","info":{"name":"nginx","severity":"high"},"matched-at":"http://192.0.2.1:80","type":"http"}'
+"#,
+        );
+        let outcome = run_batch(
+            &config,
+            &Selection::WebTag("nginx"),
+            &["http://192.0.2.1:80".into()],
+            &AtomicBool::new(false),
+            Instant::now(),
+            0,
+        )
+        .await
+        .unwrap();
+        let EngineOutcome::Completed(findings) = outcome else {
+            panic!("unexpected cancellation")
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].template_id, "nginx-cve");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_templates_provided_for_scan_is_skipped_without_failing_scan() {
+        let (dir, config) = fake_engine(
+            r#"
+printf '%s\n' '[FTL] Could not run nuclei: no templates provided for scan' >&2
+exit 1
+"#,
+        );
+        let outcome = run_batch(
+            &config,
+            &Selection::Tls,
+            &["192.0.2.1:636".into()],
+            &AtomicBool::new(false),
+            Instant::now(),
+            0,
+        )
+        .await
+        .unwrap();
+        let EngineOutcome::Completed(findings) = outcome else {
+            panic!("unexpected cancellation")
+        };
+        assert!(findings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_nonzero_exit_still_fails_scan() {
+        let (dir, config) = fake_engine(
+            r#"
+printf '%s\n' '[FTL] Could not run nuclei: invalid flag' >&2
+exit 1
+"#,
+        );
+        let error = run_batch(
+            &config,
+            &Selection::Tls,
+            &["192.0.2.1:636".into()],
+            &AtomicBool::new(false),
+            Instant::now(),
+            0,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("invalid flag"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -694,7 +777,7 @@ printf '{"template-id":"test","info":{"name":"test","severity":"high"},"matched-
         let started = Instant::now();
         let result = run_batch(
             &config,
-            &Selection::Web,
+            &Selection::WebAuto,
             &["http://192.0.2.1:80".into()],
             &AtomicBool::new(false),
             started,
@@ -719,7 +802,7 @@ printf '{"template-id":"test","info":{"name":"test","severity":"high"},"matched-
         let (result, _) = tokio::join!(
             run_batch(
                 &config,
-                &Selection::Web,
+                &Selection::WebAuto,
                 &targets,
                 &cancel,
                 Instant::now(),

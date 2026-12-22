@@ -90,13 +90,15 @@ max_result_bytes = 262144
 
 ## 固定安全参数
 
-扫描器通过参数数组直接启动进程，不经过 shell。有效调用等价于：
+扫描器通过参数数组直接启动进程，不经过 shell，并按服务识别、被动提取的产品/技术标签与端口分批执行，绝不回退为无过滤的全量模板扫描。每个批次的有效调用等价于：
 
 ```text
 nuclei
+  <批次过滤参数: -tags <tag> -pt http | -as -pt http | -tags <service> -pt tcp,javascript -nh | -tags <udp_service> -pt javascript -nh | -tags ssl,tls -pt ssl -nh>
+  -severity <severities>
+  -update-template-dir <templates_path>
   -list <临时目标文件>
   -templates <templates_path>
-  -severity <severities>
   -jsonl -silent
   -no-interactsh
   -disable-unsigned-templates
@@ -110,19 +112,22 @@ nuclei
 
 这些参数带来以下行为：
 
+- 始终带有显式模板范围（`-tags` + `-pt` 或带 `-severity` 约束的 `-as -pt http`），不再加载全量模板或发起无差别指纹探测风暴；
 - `-no-interactsh` 排除依赖 OAST 的模板；
 - `-disable-unsigned-templates` 拒绝未签名或签名不匹配的模板；
 - `-disable-update-check` 禁止扫描命令隐式检查 Nuclei 或模板更新；
 - 未传入 `-dast`、`-code` 或 `-headless`，因此不会主动启用这些高风险执行模式；
-- 只解析标准输出中的 JSONL，不保存 Nuclei 原始 request/response 字段。
+- 只解析标准输出中的 JSONL，不保存 Nuclei 原始 request/response 字段；
+- 若某批次在当前严重级别和模板目录下没有匹配模板（`no templates provided for scan`），记录日志并跳过该批次，不会中断其余批次。
 
-## 目标生成
+## 目标生成与模板选择
 
-目标来自本次任务的开放端口 observation，并去重、排序后写入临时文件：
+目标来自本次任务的开放端口 observation，结合服务识别结果分批、去重、排序后写入临时文件：
 
-- 已识别 HTTP/HTTPS/TLS 服务时生成带 scheme 的 URL；
-- 常见 Web 端口使用内置 scheme 推断；
-- 其他端点使用 `host:port`，由 Nuclei 模板协议决定处理方式；
+- **Web 服务（`http` / `https` / `doh`）**：优先从已采集的服务识别证据（HTTP 响应头、Cookie 名称、页面 `<title>`、受限正文、`web_assets` 及专用 Web 产品端口）被动提取产品/技术标签，直接按单个标签分组执行 `-tags <tag> -pt http -severity <severities>`；未命中具体产品标签时，才对已确认的 Web 端点使用 `-as -pt http -severity <severities>` 轻量 Wappalyzer 自动识别；
+- **非 Web TCP 服务**：按已识别协议映射对应标签与协议类型（如 `ssh`、`ftp`、`smtp`、`mysql`、`postgresql`、`redis`、`mongodb`、`mssql`、`smb`、`rdp`、`vnc`、`mqtt`、`telnet`、`memcached`、`ldap`、`amqp`、`rpcbind`），隐式 TLS 服务（`tls`/`ssl`/`dot`/`smtps`/`imaps`/`pop3s`/`ftps`/`mqtts`/`ldaps`/`amqps`）仅运行 `-tags ssl,tls -pt ssl -nh`；
+- **标准端口 UDP 服务**：仅当开放 UDP 端点与模板绑定的标准端口一致（`tftp/69`、`ntp/123`、`snmp/161`、`coap/5683`）时执行对应 `-tags <service> -pt javascript -nh`；
+- **端口回退（`port_fallback = true`）**：服务识别未命中时，按明确的标准服务端口与专用 Web 产品端口（如 `9200`→Elasticsearch、`6443`→Kubernetes、`5601`→Kibana、`8848`→Nacos 等，以及 `80`/`443`）回退；`8080`/`9000` 等歧义端口与未知服务不会猜测扫描；
 - IPv6 地址使用 `[address]:port` 格式。
 
 临时目标文件使用进程 ID 和 UUID 命名，正常结束、取消、超时和已处理的错误路径都会删除。
