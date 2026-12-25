@@ -36,10 +36,10 @@ max_result_bytes = 65536
 ```
 
 - `required = false` 时，zgrab2 整体失败仍会上报 masscan 已发现的开放端口。
-- `strategy = "standard"` 按端口选择应用握手，HTTPS 端口同时尝试 DoH。默认 `adaptive` 首轮结合端口线索、Banner、TLS 和 HTTP(S)，然后每轮为每个仍待确认的 TCP 端点尝试一个候选。确认具体服务后停止普通回退，HTTPS 可继续做 DoH 细分。`exhaustive` 会批量执行全部自动候选。
+- `strategy = "standard"` 按端口选择应用握手，HTTPS 端口同时尝试 DoH。默认 `adaptive` 首轮结合端口线索、Banner、TLS 和 HTTP(S)，随后按引擎分组批量波次（每端点每波最多 7 个同引擎候选）回退探测，并依据首轮传输层证据剪枝不可能命中的跨传输协议（已确认 TLS 仅探测安全应用协议；已确认非 TLS 跳过隐式 TLS 协议；Banner 超时无字节返回跳过纯服务端先发协议）。不同 IP 的外部与原生探测可并行执行，同 IP 严格遵守 `server_rate_limit`。确认具体服务后立即停止回退，HTTPS 可继续做 DoH 细分。`exhaustive` 会批量执行全部自动候选。
 - 465、990、993、995 和 8883 分别使用 SMTPS、FTPS、IMAPS、POP3S 和 MQTTS
   应用握手，不会只识别成通用 TLS；非标准端口确认存在 TLS 后会优先尝试这些安全协议。
-- `max_probes_per_endpoint` 限制 `standard` 模式及显式协议清单（`required_services`）的每端点探测预算，默认 38；`adaptive` 与 `exhaustive` 不受此上限限制（由候选协议集合、早期置信停止和阶段超时约束）。`target_timeout_seconds` 默认为 10 秒。`confidence_threshold` 控制写入 `service` 字段所需的最低置信度。阶段超时时，已确认结果仍会上报，受影响的其余端点显示「识别未完成」。
+- `max_probes_per_endpoint` 限制 `standard` 模式及显式协议清单（`required_services`）的每端点探测预算，默认 41；`adaptive` 与 `exhaustive` 不受此上限限制（由候选协议集合、传输层剪枝、早期置信停止和阶段超时约束）。`target_timeout_seconds` 默认为 10 秒。`confidence_threshold` 控制写入 `service` 字段所需的最低置信度。多批次任务临近 `max_runtime_seconds` 时，会为剩余未扫描批次预留首轮预算，当前批次提前结束深层回退并持久化已确认结果（未识别端点标记为「识别未完成」），避免前序批次耗尽预算导致后续批次未探测。
 - service observation 只保留最终服务关联的应用握手；应用模块已经包含 TLS 时不重复保存，
   HTTPS 则额外关联一份独立 TLS 握手。未识别端点不保存全部失败详情。
 - 上传批次同时限制为最多 500 条 observation 和最多 8 MiB JSON，避免少量大握手产生超大请求。

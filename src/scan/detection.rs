@@ -48,6 +48,15 @@ pub(crate) enum ProbeKind {
     Rtsp,
 }
 
+pub(crate) const FALLBACK_WAVE_SIZE: usize = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeEngine {
+    External,
+    Modbus,
+    Native,
+}
+
 impl ProbeKind {
     pub(crate) const AUTOMATIC_PROBE_COUNT: usize = Self::ALL.len();
 
@@ -108,11 +117,16 @@ impl ProbeKind {
         Self::Rtsp,
     ];
 
-    const ADAPTIVE_FALLBACK: [Self; 26] = [
+    const ADAPTIVE_FALLBACK: [Self; 28] = [
+        // Wave 1 (External/zgrab2): high-hit-rate databases, caches, remote binary protocols.
         Self::Redis,
         Self::Mysql,
         Self::Postgres,
         Self::Mongodb,
+        Self::Smb,
+        Self::Rdp,
+        Self::Memcached,
+        // Wave 2 (Native): high-hit-rate DB/RPC/broker/proxy protocols.
         Self::Mssql,
         Self::Rpcbind,
         Self::ElasticsearchTransport,
@@ -120,32 +134,38 @@ impl ProbeKind {
         Self::Socks5,
         Self::Rtsp,
         Self::Mqtt,
-        Self::Smb,
-        Self::Rdp,
-        Self::Memcached,
-        Self::Dns,
-        Self::Vnc,
-        Self::Modbus,
-        Self::Enip,
-        Self::S7,
-        Self::Opcua,
+        // Wave 3 (External/zgrab2): text/mail/remote protocols.
         Self::Ssh,
         Self::Ftp,
         Self::Telnet,
         Self::Smtp,
         Self::Pop3,
         Self::Imap,
+        // Wave 4 (Native): directory, broker, DNS, VNC, and industrial protocols.
+        Self::Dns,
+        Self::Ldap,
+        Self::Amqp,
+        Self::Vnc,
+        Self::Enip,
+        Self::S7,
+        Self::Opcua,
+        // Wave 5 (Modbus): isolated paced process.
+        Self::Modbus,
     ];
 
-    const ADAPTIVE_TLS_FALLBACK: [Self; 8] = [
+    const ADAPTIVE_TLS_FALLBACK: [Self; 10] = [
+        // Wave 1 (Native TLS)
         Self::Mqtts,
+        Self::Dot,
+        Self::Doh,
+        Self::Ldaps,
+        Self::Amqps,
+        Self::ElasticsearchTransport,
+        // Wave 2 (External TLS)
         Self::Smtps,
         Self::Imaps,
         Self::Pop3s,
         Self::Ftps,
-        Self::Dot,
-        Self::Doh,
-        Self::ElasticsearchTransport,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -286,6 +306,37 @@ impl ProbeKind {
         )
     }
 
+    pub(crate) fn is_implicit_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Https
+                | Self::Tls
+                | Self::Mqtts
+                | Self::Smtps
+                | Self::Imaps
+                | Self::Pop3s
+                | Self::Ftps
+                | Self::Dot
+                | Self::Doh
+                | Self::Ldaps
+                | Self::Amqps
+        )
+    }
+
+    fn is_pure_server_first(self) -> bool {
+        matches!(self, Self::Vnc | Self::Nats)
+    }
+
+    fn engine(self) -> ProbeEngine {
+        if self == Self::Modbus {
+            ProbeEngine::Modbus
+        } else if self.is_native() {
+            ProbeEngine::Native
+        } else {
+            ProbeEngine::External
+        }
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|probe| probe.name() == name)
     }
@@ -403,36 +454,55 @@ pub(crate) fn fallback_attempts(
     }
 
     // Summarize once instead of scanning the entire batch for each endpoint.
-    // Borrow keys and retain the existing candidate selection and probe order.
+    // Borrow keys and retain transport-level evidence to prune impossible
+    // cross-transport fallback probes without sacrificing recall.
     #[derive(Default)]
     struct EndpointEvidence {
         transport_reached: bool,
         https_succeeded: bool,
+        tls_attempted: bool,
         tls_succeeded: bool,
+        tls_saw_server_hello: bool,
+        banner_timed_out_empty: bool,
+        trailing_connect_failures: usize,
     }
     let mut endpoint_evidence: HashMap<(&str, u16), EndpointEvidence> = HashMap::new();
     for item in evidence {
         let summary = endpoint_evidence.entry((&item.ip, item.port)).or_default();
-        summary.transport_reached |= !matches!(
+        let is_connect_failure = matches!(
             item.status.as_str(),
             "connection-refused" | "connection-timeout" | "blocklisted-target" | "invalid-inputs"
         );
+        summary.transport_reached |= !is_connect_failure;
+        if is_connect_failure {
+            summary.trailing_connect_failures += 1;
+        } else {
+            summary.trailing_connect_failures = 0;
+        }
         summary.https_succeeded |= item.module == "https" && item.status == "success";
-        summary.tls_succeeded |= item.module == "tls" && item.status == "success";
+        if item.module == "tls" {
+            summary.tls_attempted = true;
+            summary.tls_succeeded |= item.status == "success";
+            summary.tls_saw_server_hello |= item
+                .detail
+                .pointer("/result/handshake_log/server_hello")
+                .is_some();
+        }
+        if item.module == "banner" && item.status == "io-timeout" && item.banner.is_none() {
+            summary.banner_timed_out_empty = true;
+        }
     }
     let confident = confident_endpoints(evidence, config);
     let completed: HashSet<_> = completed.iter().cloned().collect();
     let mut attempts = Vec::new();
     for (ip, port) in unique_tcp_endpoints(open_ports) {
-        // When every initial probe failed at the TCP connect stage, further
-        // probes cannot succeed either. Skip the fallback round instead of
-        // waiting out another full set of connect timeouts on a dead endpoint.
-        // Only statuses known to originate from the connect attempt (or before
-        // it) suppress fallback; ambiguous connection-error and any post-connect
-        // status (protocol-error, io-timeout, connection-closed, ...) mean the
-        // transport may have been reached, so the endpoint keeps its fallback.
+        // When every initial probe failed at the TCP connect stage, or the
+        // latest probes repeatedly failed to establish TCP, further probes
+        // cannot succeed either.
         let summary = endpoint_evidence.get(&(ip.as_str(), port));
-        if summary.is_some_and(|summary| !summary.transport_reached) {
+        if summary.is_some_and(|summary| {
+            !summary.transport_reached || summary.trailing_connect_failures >= 4
+        }) {
             continue;
         }
         // HTTPS is also DoH's transport. Refine it before treating the endpoint
@@ -447,28 +517,71 @@ pub(crate) fn fallback_attempts(
         if confident.contains(&(ip.clone(), port)) && !refine_https {
             continue;
         }
+        if refine_https {
+            attempts.push(ProbeAttempt {
+                ip: ip.clone(),
+                port,
+                probe: ProbeKind::Doh,
+            });
+            continue;
+        }
         // Banner already covers server-first text protocols well, so spend
-        // fallback rounds on binary/client-first protocols first.
+        // fallback waves on engine-grouped binary/client-first protocols first.
         let tls_succeeded = summary.is_some_and(|summary| summary.tls_succeeded);
+        let tls_definitively_absent = summary.is_some_and(|summary| {
+            summary.tls_attempted && !summary.tls_succeeded && !summary.tls_saw_server_hello
+        });
+        let banner_timed_out_empty = summary.is_some_and(|summary| summary.banner_timed_out_empty);
         let preferred: &[ProbeKind] = if tls_succeeded {
             &ProbeKind::ADAPTIVE_TLS_FALLBACK
         } else {
             &ProbeKind::ADAPTIVE_FALLBACK
         };
-        let next = refine_https
-            .then_some(ProbeKind::Doh)
-            .into_iter()
-            .chain(preferred.iter().copied())
+        let mut seen = HashSet::new();
+        let eligible = preferred
+            .iter()
+            .copied()
             .chain(ProbeKind::ALL)
+            .filter(|probe| seen.insert(*probe))
             .filter(|probe| tcp_probe_allowed(config, *probe))
+            .filter(|probe| {
+                if tls_succeeded {
+                    probe.is_implicit_tls() || *probe == ProbeKind::ElasticsearchTransport
+                } else if tls_definitively_absent && probe.is_implicit_tls() {
+                    false
+                } else {
+                    !(banner_timed_out_empty && probe.is_pure_server_first())
+                }
+            })
             .map(|probe| ProbeAttempt {
                 ip: ip.clone(),
                 port,
                 probe,
             })
-            .find(|attempt| !completed.contains(attempt));
-        if let Some(attempt) = next {
-            attempts.push(attempt);
+            .filter(|attempt| !completed.contains(attempt));
+
+        let mut wave_engine = None;
+        let mut emitted = 0usize;
+        for attempt in eligible {
+            let engine = attempt.probe.engine();
+            match wave_engine {
+                None => {
+                    wave_engine = Some(engine);
+                    attempts.push(attempt);
+                    emitted = 1;
+                    if engine == ProbeEngine::Modbus || emitted >= FALLBACK_WAVE_SIZE {
+                        break;
+                    }
+                }
+                Some(selected_engine) if engine == selected_engine => {
+                    attempts.push(attempt);
+                    emitted += 1;
+                    if emitted >= FALLBACK_WAVE_SIZE {
+                        break;
+                    }
+                }
+                Some(_) => continue,
+            }
         }
     }
     attempts
@@ -1059,7 +1172,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let result =
                     std::hint::black_box(fallback_attempts(&ports, &initial, &evidence, &config));
-                assert_eq!(result.len(), count * 4);
+                assert_eq!(result.len(), count * FALLBACK_WAVE_SIZE);
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             samples.sort_by(f64::total_cmp);
@@ -1080,19 +1193,26 @@ mod tests {
         let initial = initial_attempts(&[port(9000)], &config);
         assert_eq!(initial.len(), 4);
         let fallback = fallback_attempts(&[port(9000)], &initial, &[], &config);
-        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback.len(), FALLBACK_WAVE_SIZE);
         assert!(fallback.iter().all(|attempt| !initial.contains(attempt)));
-        assert_eq!(fallback[0].probe, ProbeKind::Redis);
+        assert_eq!(
+            fallback.iter().map(|a| a.probe).collect::<Vec<_>>(),
+            vec![
+                ProbeKind::Redis,
+                ProbeKind::Mysql,
+                ProbeKind::Postgres,
+                ProbeKind::Mongodb,
+                ProbeKind::Smb,
+                ProbeKind::Rdp,
+                ProbeKind::Memcached,
+            ]
+        );
         let mut attempted = initial;
-        for expected in [ProbeKind::Redis, ProbeKind::Mysql, ProbeKind::Postgres] {
-            let next = fallback_attempts(&[port(9000)], &attempted, &[], &config);
-            assert_eq!(next.len(), 1);
-            assert_eq!(next[0].probe, expected);
-            attempted.extend(next);
-        }
-        let next = fallback_attempts(&[port(9000)], &attempted, &[], &config);
-        assert_eq!(next.len(), 1);
-        assert!(!attempted.contains(&next[0]));
+        attempted.extend(fallback);
+        let second_wave = fallback_attempts(&[port(9000)], &attempted, &[], &config);
+        assert_eq!(second_wave.len(), FALLBACK_WAVE_SIZE);
+        assert!(second_wave.iter().all(|a| a.probe.is_native()));
+        assert!(second_wave.iter().all(|a| !attempted.contains(a)));
     }
 
     #[test]
@@ -1120,15 +1240,20 @@ mod tests {
         };
         let endpoints = [port(11433)];
         let mut attempted = initial_attempts(&endpoints, &config);
+        let mut waves = 0usize;
         loop {
             let next = fallback_attempts(&endpoints, &attempted, &[], &config);
             if next.is_empty() {
                 break;
             }
-            assert_eq!(next.len(), 1);
-            assert!(!attempted.contains(&next[0]));
+            waves += 1;
+            assert!(!next.is_empty() && next.len() <= FALLBACK_WAVE_SIZE);
+            let engine = next[0].probe.engine();
+            assert!(next.iter().all(|item| item.probe.engine() == engine));
+            assert!(next.iter().all(|item| !attempted.contains(item)));
             attempted.extend(next);
         }
+        assert!(waves <= 8, "expected <= 8 fallback waves, got {waves}");
         assert_eq!(attempted.len(), ProbeKind::ALL.len());
         assert_eq!(
             attempted
@@ -1573,15 +1698,78 @@ mod tests {
             ..ServiceDetectionConfig::default()
         };
         let ports = [port(10465)];
-        let initial = initial_attempts(&ports, &config);
+        let mut attempted = initial_attempts(&ports, &config);
         let evidence = [evidence("tls", 10465, "success", None)];
-        let mut attempted = initial;
-        for expected in [ProbeKind::Mqtts, ProbeKind::Smtps, ProbeKind::Imaps] {
+        let mut fallback_probes = Vec::new();
+        let mut waves = 0usize;
+        loop {
             let next = fallback_attempts(&ports, &attempted, &evidence, &config);
-            assert_eq!(next.len(), 1);
-            assert_eq!(next[0].probe, expected);
+            if next.is_empty() {
+                break;
+            }
+            waves += 1;
+            fallback_probes.extend(next.iter().map(|a| a.probe));
             attempted.extend(next);
         }
+        assert_eq!(waves, 2, "TLS fallback should complete in 2 engine waves");
+        assert_eq!(fallback_probes[0], ProbeKind::Mqtts);
+        assert!(fallback_probes.contains(&ProbeKind::Smtps));
+        assert!(fallback_probes.contains(&ProbeKind::Ldaps));
+        assert!(fallback_probes.contains(&ProbeKind::Amqps));
+        assert!(
+            fallback_probes
+                .iter()
+                .all(|p| p.is_implicit_tls() || *p == ProbeKind::ElasticsearchTransport),
+            "TLS endpoint must not waste probes on plaintext protocols: {fallback_probes:?}"
+        );
+    }
+
+    #[test]
+    fn confirmed_non_tls_and_silent_banner_prune_impossible_probes() {
+        let config = ServiceDetectionConfig::default();
+        let ports = [port(19000)];
+        let mut attempted = initial_attempts(&ports, &config);
+        let initial_ev = vec![
+            evidence("banner", 19000, "io-timeout", None),
+            evidence("tls", 19000, "protocol-error", None),
+            evidence("http", 19000, "io-timeout", None),
+            evidence("https", 19000, "protocol-error", None),
+        ];
+        let mut all_fallback = Vec::new();
+        let mut waves = 0usize;
+        loop {
+            let next = fallback_attempts(&ports, &attempted, &initial_ev, &config);
+            if next.is_empty() {
+                break;
+            }
+            waves += 1;
+            all_fallback.extend(next.iter().map(|a| a.probe));
+            attempted.extend(next);
+        }
+        assert!(
+            waves <= 5,
+            "plaintext fallback should finish in <= 5 waves, got {waves}"
+        );
+        assert!(all_fallback.iter().all(|p| !p.is_implicit_tls()));
+        assert!(!all_fallback.contains(&ProbeKind::Vnc));
+        assert!(!all_fallback.contains(&ProbeKind::Nats));
+        assert!(all_fallback.contains(&ProbeKind::Redis));
+        assert!(all_fallback.contains(&ProbeKind::Modbus));
+    }
+
+    #[test]
+    fn repeated_connect_failures_stop_further_fallback() {
+        let config = ServiceDetectionConfig::default();
+        let ports = [port(19001)];
+        let initial = initial_attempts(&ports, &config);
+        let ev = vec![
+            evidence("banner", 19001, "io-timeout", None),
+            evidence("redis", 19001, "connection-refused", None),
+            evidence("mysql", 19001, "connection-refused", None),
+            evidence("postgres", 19001, "connection-timeout", None),
+            evidence("mongodb", 19001, "connection-refused", None),
+        ];
+        assert!(fallback_attempts(&ports, &initial, &ev, &config).is_empty());
     }
 
     #[test]
@@ -1594,7 +1782,7 @@ mod tests {
         let initial = initial_attempts(&ports, &config);
         let evidence = [evidence("tls", 636, "success", None)];
         let next = fallback_attempts(&ports, &initial, &evidence, &config);
-        assert_eq!(next.len(), 1);
+        assert!(!next.is_empty());
         assert_eq!(next[0].probe, ProbeKind::Mqtts);
     }
 

@@ -35,6 +35,61 @@ pub(in crate::scan) fn is_probe_timeout(reason: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+struct ProgressContext {
+    chunk_index: usize,
+    chunk_count: usize,
+    round: usize,
+    completed_endpoints: usize,
+    total_endpoints: usize,
+    identified_services: usize,
+    stage_started: Instant,
+    deadline: Instant,
+}
+
+impl ProgressContext {
+    fn remaining_chunks(self) -> usize {
+        self.chunk_count.saturating_sub(self.chunk_index)
+    }
+
+    fn remaining_budget_ms(self) -> u64 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64
+    }
+
+    fn estimated_remaining_ms(self) -> Option<u64> {
+        if self.completed_endpoints == 0 || self.completed_endpoints >= self.total_endpoints {
+            return None;
+        }
+        let elapsed_ms = self.stage_started.elapsed().as_millis() as u64;
+        let remaining = (self.total_endpoints - self.completed_endpoints) as u128;
+        let est =
+            u128::from(elapsed_ms).saturating_mul(remaining) / self.completed_endpoints as u128;
+        u64::try_from(est).ok()
+    }
+}
+
+fn fallback_budget_reserve(
+    config: &ServiceDetectionConfig,
+    budget_ms: u64,
+    remaining_unvisited_chunks: usize,
+) -> Duration {
+    if !config.automatic_adaptive() || remaining_unvisited_chunks == 0 {
+        return Duration::ZERO;
+    }
+    let per_chunk = Duration::from_secs(
+        config
+            .target_timeout_seconds
+            .saturating_mul(2)
+            .clamp(10, 30),
+    );
+    let desired =
+        per_chunk.saturating_mul(u32::try_from(remaining_unvisited_chunks).unwrap_or(u32::MAX));
+    let cap = Duration::from_millis(budget_ms / 2);
+    desired.min(cap)
+}
+
 #[derive(Default)]
 struct StderrCapture {
     text: String,
@@ -155,6 +210,9 @@ pub(crate) async fn run_with_journal(
     }
     let first_chunk = journal.as_ref().map_or(0, |j| j.state.chunk);
     let chunk_count = open_ports.len().div_ceil(config.batch_endpoints);
+    let mut completed_endpoints = first_chunk
+        .saturating_mul(config.batch_endpoints)
+        .min(open_ports.len());
     tracing::info!(
         event = "ServiceDetectionStarted",
         endpoint_count = open_ports.len(),
@@ -201,6 +259,17 @@ pub(crate) async fn run_with_journal(
         // rounds so a native fallback probe inherits the window left by the
         // initial round's probes to the same IP.
         let mut pacing: HashMap<String, Instant> = HashMap::new();
+        let mut round = 0usize;
+        let progress_ctx = |round: usize, identified_services: usize| ProgressContext {
+            chunk_index,
+            chunk_count,
+            round,
+            completed_endpoints,
+            total_endpoints: open_ports.len(),
+            identified_services,
+            stage_started: started,
+            deadline,
+        };
         let result = run_attempts(
             config,
             &attempted,
@@ -208,10 +277,12 @@ pub(crate) async fn run_with_journal(
             cancel_requested,
             deadline,
             &mut pacing,
+            progress_ctx(round, services.len()),
         )
         .await;
         let mut evidence;
         let mut timeout_reason = None;
+        let mut fallback_degraded = false;
         match result {
             Ok(ProcessOutcome::Completed(e)) => evidence = e,
             Ok(ProcessOutcome::TimedOut(e, reason)) => {
@@ -227,11 +298,35 @@ pub(crate) async fn run_with_journal(
                 return Err(error);
             }
         }
+        let remaining_unvisited_chunks = chunk_count.saturating_sub(chunk_index + 1);
+        let fallback_reserve =
+            fallback_budget_reserve(config, budget_ms, remaining_unvisited_chunks);
         while timeout_reason.is_none() {
             let next = fallback_attempts(ports, &attempted, &evidence, config);
             if next.is_empty() {
                 break;
             }
+            let remaining_budget = deadline.saturating_duration_since(Instant::now());
+            if remaining_budget <= fallback_reserve {
+                fallback_degraded = true;
+                let pending_endpoints: HashSet<_> = next
+                    .iter()
+                    .map(|attempt| (attempt.ip.as_str(), attempt.port))
+                    .collect();
+                tracing::warn!(
+                    event = "ServiceDetectionFallbackDegraded",
+                    chunk_index,
+                    chunk_count,
+                    remaining_chunks = remaining_unvisited_chunks,
+                    round = round + 1,
+                    degraded_endpoints = pending_endpoints.len(),
+                    remaining_budget_ms = remaining_budget.as_millis() as u64,
+                    reserved_ms = fallback_reserve.as_millis() as u64,
+                    "skipping deeper fallback waves on current chunk to preserve initial coverage for remaining chunks"
+                );
+                break;
+            }
+            round += 1;
             match run_attempts(
                 config,
                 &next,
@@ -239,6 +334,7 @@ pub(crate) async fn run_with_journal(
                 cancel_requested,
                 deadline,
                 &mut pacing,
+                progress_ctx(round, services.len()),
             )
             .await
             {
@@ -270,6 +366,19 @@ pub(crate) async fn run_with_journal(
             retained.push(service);
         }
         let mut block = retained;
+        if fallback_degraded && timeout_reason.is_none() {
+            let confirmed = confident_endpoints(&evidence, config);
+            let remaining_probes = fallback_attempts(ports, &attempted, &evidence, config);
+            let outstanding: HashSet<_> = remaining_probes
+                .iter()
+                .map(|attempt| (attempt.ip.as_str(), attempt.port))
+                .collect();
+            let pending = ports.iter().filter(|port| {
+                outstanding.contains(&(port.ip.as_str(), port.port))
+                    && !confirmed.contains(&(port.ip.clone(), port.port))
+            });
+            mark_incomplete(&mut block, pending, &mut service_bytes)?;
+        }
         if let Some(reason) = timeout_reason {
             save_elapsed(&mut journal, previous_elapsed, started)?;
             if config.automatic_adaptive() && is_probe_timeout(reason) {
@@ -336,19 +445,37 @@ pub(crate) async fn run_with_journal(
             )?;
         }
         services.extend(block);
+        completed_endpoints = completed_endpoints.saturating_add(ports.len());
         // The completed block is journaled first: cancellation during
         // enrichment must not lose finished probes on restart.
         if cancel_requested.load(Ordering::Relaxed) {
             save_elapsed(&mut journal, previous_elapsed, started)?;
             return Ok(EngineOutcome::Cancelled);
         }
+        let ctx_done = ProgressContext {
+            chunk_index: chunk_index + 1,
+            chunk_count,
+            round,
+            completed_endpoints,
+            total_endpoints: open_ports.len(),
+            identified_services: services.len(),
+            stage_started: started,
+            deadline,
+        };
         tracing::info!(
             event = "ServiceDetectionChunkCompleted",
             chunk_index,
             chunk_count,
+            remaining_chunks = ctx_done.remaining_chunks(),
+            rounds_executed = round + 1,
+            fallback_degraded,
             endpoint_count = ports.len(),
+            completed_endpoints,
+            total_endpoints = open_ports.len(),
             service_count = services.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
+            remaining_budget_ms = ctx_done.remaining_budget_ms(),
+            estimated_remaining_ms = ctx_done.estimated_remaining_ms(),
             "service detection block completed"
         );
     }
@@ -434,6 +561,7 @@ async fn run_attempts(
     // fallback rounds of a block so the politeness window survives round
     // boundaries as well as the external/native engine boundary.
     pacing: &mut HashMap<String, Instant>,
+    progress_ctx: ProgressContext,
 ) -> Result<ProcessOutcome, ScannerError> {
     let external: Vec<_> = attempts
         .iter()
@@ -447,12 +575,109 @@ async fn run_attempts(
         .filter(|a| a.probe == ProbeKind::Modbus)
         .cloned()
         .collect();
+    let external_ips: HashSet<&str> = external
+        .iter()
+        .chain(modbus.iter())
+        .map(|a| a.ip.as_str())
+        .collect();
+    let (shared_native, disjoint_native): (Vec<&ProbeAttempt>, Vec<&ProbeAttempt>) = attempts
+        .iter()
+        .filter(|a| a.probe.is_native())
+        .partition(|a| external_ips.contains(a.ip.as_str()));
+
     let mut evidence = Vec::new();
-    for group in [&external, &modbus] {
-        if group.is_empty() {
-            continue;
+    let mut timeout_reason = None;
+
+    // Split per-IP pacing for disjoint native IPs so they can execute in
+    // parallel with external/modbus zgrab2 subprocesses without ever touching
+    // the same target IP concurrently.
+    let mut disjoint_pacing = HashMap::new();
+    for attempt in &disjoint_native {
+        if let Some((k, v)) = pacing.remove_entry(&attempt.ip) {
+            disjoint_pacing.insert(k, v);
         }
-        match run_zgrab_attempts(config, group, address_family, cancel, deadline).await? {
+    }
+
+    let external_fut = async {
+        let mut ext_evidence = Vec::new();
+        for group in [&external, &modbus] {
+            if group.is_empty() {
+                continue;
+            }
+            match run_zgrab_attempts(
+                config,
+                group,
+                address_family,
+                cancel,
+                deadline,
+                progress_ctx,
+            )
+            .await?
+            {
+                ProcessOutcome::Completed(mut items) => ext_evidence.append(&mut items),
+                ProcessOutcome::TimedOut(mut items, reason) => {
+                    ext_evidence.append(&mut items);
+                    return Ok::<_, ScannerError>(ProcessOutcome::TimedOut(ext_evidence, reason));
+                }
+                ProcessOutcome::Cancelled => return Ok(ProcessOutcome::Cancelled),
+            }
+        }
+        Ok(ProcessOutcome::Completed(ext_evidence))
+    };
+    let disjoint_native_fut = async {
+        if disjoint_native.is_empty() {
+            return Ok(ProcessOutcome::Completed(Vec::new()));
+        }
+        run_native_attempts(
+            config,
+            &disjoint_native,
+            cancel,
+            deadline,
+            &mut disjoint_pacing,
+            progress_ctx,
+        )
+        .await
+    };
+
+    let (ext_res, disj_res) = tokio::join!(external_fut, disjoint_native_fut);
+    pacing.extend(disjoint_pacing);
+    for res in [ext_res, disj_res] {
+        match res? {
+            ProcessOutcome::Completed(mut items) => evidence.append(&mut items),
+            ProcessOutcome::TimedOut(mut items, reason) => {
+                evidence.append(&mut items);
+                if timeout_reason.is_none() {
+                    timeout_reason = Some(reason);
+                }
+            }
+            ProcessOutcome::Cancelled => return Ok(ProcessOutcome::Cancelled),
+        }
+    }
+    if let Some(reason) = timeout_reason {
+        return Ok(ProcessOutcome::TimedOut(evidence, reason));
+    }
+
+    // Carry the per-IP politeness window across the engine boundary: an IP that
+    // just received external/modbus connections must wait one interval before
+    // its first native probe, otherwise the native phase could connect less
+    // than 1/server_rate_limit after the last zgrab2 connection to that IP.
+    let gap = Duration::from_secs_f64(1.0 / f64::from(config.server_rate_limit.max(1)));
+    let boundary = Instant::now() + gap;
+    for attempt in external.iter().chain(modbus.iter()) {
+        pacing.insert(attempt.ip.clone(), boundary);
+    }
+
+    if !shared_native.is_empty() {
+        match run_native_attempts(
+            config,
+            &shared_native,
+            cancel,
+            deadline,
+            pacing,
+            progress_ctx,
+        )
+        .await?
+        {
             ProcessOutcome::Completed(mut items) => evidence.append(&mut items),
             ProcessOutcome::TimedOut(mut items, reason) => {
                 evidence.append(&mut items);
@@ -461,36 +686,47 @@ async fn run_attempts(
             ProcessOutcome::Cancelled => return Ok(ProcessOutcome::Cancelled),
         }
     }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ProcessOutcome::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Ok(ProcessOutcome::TimedOut(
+            evidence,
+            "service_detection_runtime_exceeded",
+        ));
+    }
+    Ok(ProcessOutcome::Completed(evidence))
+}
+
+async fn run_native_attempts(
+    config: &ServiceDetectionConfig,
+    native: &[&ProbeAttempt],
+    cancel: &AtomicBool,
+    deadline: Instant,
+    pacing: &mut HashMap<String, Instant>,
+    progress_ctx: ProgressContext,
+) -> Result<ProcessOutcome, ScannerError> {
     // server_rate_limit is a per-target-IP connection rate — the same contract
     // zgrab2 applies to external probes. Pace each IP independently instead of
-    // serializing every native probe behind one global interval: a block with
-    // hundreds of endpoints would otherwise spend tens of seconds queueing
-    // probes that touch distinct IPs.
+    // serializing every native probe behind one global interval.
     let gap = Duration::from_secs_f64(1.0 / f64::from(config.server_rate_limit.max(1)));
     let senders = config.senders.max(1) as usize;
-    let native: Vec<_> = attempts.iter().filter(|a| a.probe.is_native()).collect();
     let mut pending: VecDeque<(usize, &ProbeAttempt)> =
         native.iter().copied().enumerate().collect();
-    // Carry the per-IP politeness window across the engine boundary: an IP that
-    // just received external/modbus connections must wait one interval before
-    // its first native probe, otherwise the native phase could connect less
-    // than 1/server_rate_limit after the last zgrab2 connection to that IP.
-    // IPs with no external attempt this round keep any schedule inherited from
-    // the previous round (native-only IPs start immediately on first touch).
-    let boundary = Instant::now() + gap;
-    for attempt in external.iter().chain(modbus.iter()) {
-        pacing.insert(attempt.ip.clone(), boundary);
-    }
     let mut running = JoinSet::new();
     let mut completed = Vec::new();
     let mut progress = tokio::time::interval(Duration::from_secs(30));
+    // Consume the immediate first tick so progress logs report real elapsed
+    // work instead of firing completed_probes=0 at t=0ms.
+    progress.tick().await;
     while !pending.is_empty() || !running.is_empty() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(ProcessOutcome::Cancelled);
         }
         if Instant::now() >= deadline {
             completed.sort_by_key(|(index, _)| *index);
-            evidence.extend(completed.into_iter().map(|(_, result)| result));
+            let evidence = completed.into_iter().map(|(_, result)| result).collect();
             return Ok(ProcessOutcome::TimedOut(
                 evidence,
                 "service_detection_runtime_exceeded",
@@ -532,12 +768,29 @@ async fn run_attempts(
                 completed.push(result);
             }
             _ = tokio::time::sleep_until(next_wake), if !pending.is_empty() && running.len() < senders => {}
-            _ = progress.tick() => tracing::info!(event="ServiceDetectionProgress", completed_probes=completed.len(), total_probes=native.len(), in_flight=running.len(), "native service probes progressing"),
+            _ = progress.tick() => tracing::info!(
+                event = "ServiceDetectionProgress",
+                engine = "native",
+                chunk_index = progress_ctx.chunk_index,
+                chunk_count = progress_ctx.chunk_count,
+                remaining_chunks = progress_ctx.remaining_chunks(),
+                round = progress_ctx.round,
+                completed_endpoints = progress_ctx.completed_endpoints,
+                total_endpoints = progress_ctx.total_endpoints,
+                identified_services = progress_ctx.identified_services,
+                completed_probes = completed.len(),
+                total_probes = native.len(),
+                in_flight = running.len(),
+                elapsed_ms = progress_ctx.stage_started.elapsed().as_millis() as u64,
+                remaining_budget_ms = progress_ctx.remaining_budget_ms(),
+                estimated_remaining_ms = progress_ctx.estimated_remaining_ms(),
+                "native service probes progressing"
+            ),
             _ = tokio::time::sleep_until(deadline) => {},
         }
     }
     completed.sort_by_key(|(index, _)| *index);
-    evidence.extend(completed.into_iter().map(|(_, result)| result));
+    let evidence = completed.into_iter().map(|(_, result)| result).collect();
     if cancel.load(Ordering::Relaxed) {
         return Ok(ProcessOutcome::Cancelled);
     }
@@ -556,6 +809,7 @@ async fn run_zgrab_attempts(
     address_family: &str,
     cancel_requested: &AtomicBool,
     deadline: Instant,
+    progress_ctx: ProgressContext,
 ) -> Result<ProcessOutcome, ScannerError> {
     let input = build_zgrab_input(attempts);
 
@@ -705,10 +959,28 @@ async fn run_zgrab_attempts(
                 return Ok(ProcessOutcome::TimedOut(results, "service_detection_idle_timeout"));
             },
             _ = progress.tick() => {
-                tracing::info!(event="ServiceDetectionProgress", process_id=?process_id,
-                    probe_count=attempts.len(), output_count=results.len(), invalid_lines,
-                    output_bytes, elapsed_ms=started_at.elapsed().as_millis() as u64,
-                    idle_ms=last_progress.elapsed().as_millis() as u64, "service detection progress");
+                tracing::info!(
+                    event = "ServiceDetectionProgress",
+                    engine = "zgrab2",
+                    process_id = ?process_id,
+                    chunk_index = progress_ctx.chunk_index,
+                    chunk_count = progress_ctx.chunk_count,
+                    remaining_chunks = progress_ctx.remaining_chunks(),
+                    round = progress_ctx.round,
+                    completed_endpoints = progress_ctx.completed_endpoints,
+                    total_endpoints = progress_ctx.total_endpoints,
+                    identified_services = progress_ctx.identified_services,
+                    probe_count = attempts.len(),
+                    output_count = results.len(),
+                    invalid_lines,
+                    output_bytes,
+                    elapsed_ms = started_at.elapsed().as_millis() as u64,
+                    stage_elapsed_ms = progress_ctx.stage_started.elapsed().as_millis() as u64,
+                    remaining_budget_ms = progress_ctx.remaining_budget_ms(),
+                    estimated_remaining_ms = progress_ctx.estimated_remaining_ms(),
+                    idle_ms = last_progress.elapsed().as_millis() as u64,
+                    "service detection progress"
+                );
                 continue;
             },
             _ = sleep(Duration::from_millis(200)) => continue,
@@ -1500,6 +1772,19 @@ while true; do printf '{}\n'; sleep 0.05; done
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    fn test_progress(deadline: Instant) -> ProgressContext {
+        ProgressContext {
+            chunk_index: 0,
+            chunk_count: 1,
+            round: 0,
+            completed_endpoints: 0,
+            total_endpoints: 1,
+            identified_services: 0,
+            stage_started: Instant::now(),
+            deadline,
+        }
+    }
+
     fn open_port(ip: &str, port: u16, protocol: &str) -> PortObservation {
         PortObservation {
             ip: ip.into(),
@@ -1782,13 +2067,15 @@ while true; do printf '{}\n'; sleep 0.05; done
         };
         let endpoint = open_port("127.0.0.1", port, "tcp");
         let attempts = initial_attempts(std::slice::from_ref(&endpoint), &config);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let ProcessOutcome::Completed(raw) = run_attempts(
             &config,
             &attempts,
             "ipv4",
             &AtomicBool::new(false),
-            Instant::now() + Duration::from_secs(15),
+            deadline,
             &mut HashMap::new(),
+            test_progress(deadline),
         )
         .await
         .unwrap() else {
@@ -2324,13 +2611,15 @@ else:
                 probe: ProbeKind::Modbus,
             },
         ];
+        let deadline = Instant::now() + Duration::from_secs(1);
         let outcome = run_attempts(
             &config,
             &attempts,
             "ipv4",
             &AtomicBool::new(false),
-            Instant::now() + Duration::from_secs(1),
+            deadline,
             &mut HashMap::new(),
+            test_progress(deadline),
         )
         .await
         .unwrap();
@@ -2451,12 +2740,12 @@ done
             &path,
             br#"#!/bin/sh
 while IFS=',' read -r ip domain tag port; do
-  if [ "$port:$tag" = "13306:mysql" ] || [ "$port:$tag" = "27018:mongodb" ]; then
+  if [ "$port:$tag" = "13306:mysql" ] || [ "$port:$tag" = "27018:mongodb" ] || [ "$port:$tag" = "22022:ssh" ]; then
     status=success
   else
     status=protocol-error
   fi
-  printf '{"ip":"%s","data":{"%s":{"status":"%s","protocol":"%s","port":%s,"result":{"banner":"mysql identified"}}}}\n' "$ip" "$tag" "$status" "$tag" "$port"
+  printf '{"ip":"%s","data":{"%s":{"status":"%s","protocol":"%s","port":%s,"result":{"banner":"service identified"}}}}\n' "$ip" "$tag" "$status" "$tag" "$port"
 done
 "#,
         )
@@ -2474,6 +2763,7 @@ done
             &[
                 open_port("192.0.2.20", 13306, "tcp"),
                 open_port("192.0.2.21", 27018, "tcp"),
+                open_port("192.0.2.22", 22022, "tcp"),
             ],
             "ipv4",
             &AtomicBool::new(false),
@@ -2485,13 +2775,23 @@ done
         let EngineOutcome::Completed(results) = outcome else {
             panic!("service detection must complete");
         };
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         assert_eq!(results[0].port, 13306);
         assert_eq!(results[0].service.as_deref(), Some("mysql"));
-        assert_eq!(results[0].data.as_ref().unwrap()["attempt_count"], 6);
         assert_eq!(results[1].port, 27018);
         assert_eq!(results[1].service.as_deref(), Some("mongodb"));
-        assert_eq!(results[1].data.as_ref().unwrap()["attempt_count"], 8);
+        assert_eq!(results[2].port, 22022);
+        assert_eq!(results[2].service.as_deref(), Some("ssh"));
+        // 13306 & 27018 confirm in wave 1 (4 initial + 7 wave-1 = 11) and stop
+        // before wave 2/3, while 22022 continues until wave 3 confirms ssh.
+        let wave1_attempts = results[0].data.as_ref().unwrap()["attempt_count"]
+            .as_u64()
+            .unwrap();
+        let wave3_attempts = results[2].data.as_ref().unwrap()["attempt_count"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(wave1_attempts, 11);
+        assert!(wave3_attempts > wave1_attempts);
     }
 
     #[test]
@@ -2558,6 +2858,7 @@ done
                 &AtomicBool::new(false),
                 deadline,
                 &mut HashMap::new(),
+                test_progress(deadline),
             )
             .await
             .unwrap();
@@ -2589,6 +2890,7 @@ done
             target_timeout_seconds: 5,
             ..Default::default()
         };
+        let deadline = Instant::now() + Duration::from_secs(5);
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             run_attempts(
@@ -2596,8 +2898,9 @@ done
                 &[attempt.clone(), attempt],
                 "ipv4",
                 &AtomicBool::new(false),
-                Instant::now() + Duration::from_secs(5),
+                deadline,
                 &mut HashMap::new(),
+                test_progress(deadline),
             ),
         )
         .await
@@ -2719,13 +3022,15 @@ done
             },
         ];
         let started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
         let result = run_attempts(
             &config,
             &attempts,
             "ipv4",
             &AtomicBool::new(false),
-            Instant::now() + Duration::from_secs(5),
+            deadline,
             &mut HashMap::new(),
+            test_progress(deadline),
         )
         .await
         .unwrap();
@@ -2771,14 +3076,30 @@ done
         let deadline = Instant::now() + Duration::from_secs(5);
         // One shared schedule across both rounds, as run_with_journal passes.
         let mut pacing: HashMap<String, Instant> = HashMap::new();
-        let first = run_attempts(&config, &initial, "ipv4", &cancel, deadline, &mut pacing)
-            .await
-            .unwrap();
+        let first = run_attempts(
+            &config,
+            &initial,
+            "ipv4",
+            &cancel,
+            deadline,
+            &mut pacing,
+            test_progress(deadline),
+        )
+        .await
+        .unwrap();
         assert!(matches!(first, ProcessOutcome::Completed(_)));
         let started = Instant::now();
-        let second = run_attempts(&config, &fallback, "ipv4", &cancel, deadline, &mut pacing)
-            .await
-            .unwrap();
+        let second = run_attempts(
+            &config,
+            &fallback,
+            "ipv4",
+            &cancel,
+            deadline,
+            &mut pacing,
+            test_progress(deadline),
+        )
+        .await
+        .unwrap();
         let elapsed = started.elapsed();
         assert!(matches!(second, ProcessOutcome::Completed(_)));
         // The fallback round is native-only for this IP; it must still wait out
@@ -2790,5 +3111,259 @@ done
         );
         first_server.await.unwrap();
         second_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn disjoint_ip_native_and_external_probes_run_in_parallel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let vnc_port = listener.local_addr().unwrap().port();
+        let vnc_server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stream.write_all(b"RFB 003.008\n").await.unwrap();
+        });
+        let path = std::env::temp_dir().join(format!("scanner-disjoint-{}", uuid::Uuid::now_v7()));
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nsleep 0.3\nprintf '{\"ip\":\"127.0.0.1\",\"data\":{\"banner\":{\"status\":\"success\",\"port\":80,\"result\":{\"banner\":\"HTTP/1.1 200 OK\"}}}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = ServiceDetectionConfig {
+            zgrab_path: path.to_string_lossy().into_owned(),
+            server_rate_limit: 20,
+            ..Default::default()
+        };
+        let attempts = [
+            ProbeAttempt {
+                ip: "127.0.0.1".into(),
+                port: 80,
+                probe: ProbeKind::Banner,
+            },
+            ProbeAttempt {
+                ip: "127.0.0.2".into(),
+                port: vnc_port,
+                probe: ProbeKind::Vnc,
+            },
+        ];
+        let started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = run_attempts(
+            &config,
+            &attempts,
+            "ipv4",
+            &AtomicBool::new(false),
+            deadline,
+            &mut HashMap::new(),
+            test_progress(deadline),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        std::fs::remove_file(path).unwrap();
+        vnc_server.await.unwrap();
+        let ProcessOutcome::Completed(evidence) = result else {
+            panic!("probes did not complete")
+        };
+        assert_eq!(evidence.len(), 2);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "disjoint external+native probes should overlap in parallel, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fair_budget_degradation_preserves_initial_coverage_for_later_chunks() {
+        use crate::types::ServiceDetectionStrategy;
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("scanner-degrade-{}", uuid::Uuid::now_v7()));
+        // Chunk 0 has an unidentified endpoint (19000) and a fast http endpoint (80).
+        // Chunk 1 has a fast http endpoint (80).
+        // Each zgrab invocation sleeps 1.1s so with max_runtime_seconds=2 and
+        // reserve=min(10s, budget/2)=1s, chunk 0 degrades its fallback waves and
+        // hands remaining time to chunk 1 instead of starving chunk 1.
+        std::fs::write(
+            &path,
+            br#"#!/bin/sh
+sleep 1.1
+while IFS=',' read -r ip domain tag port; do
+  if [ "$port:$tag" = "80:http" ]; then
+    status=success
+  else
+    status=protocol-error
+  fi
+  printf '{"ip":"%s","data":{"%s":{"status":"%s","protocol":"%s","port":%s,"result":{"banner":"ok"}}}}\n' "$ip" "$tag" "$status" "$tag" "$port"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = ServiceDetectionConfig {
+            enabled: true,
+            strategy: ServiceDetectionStrategy::Adaptive,
+            batch_endpoints: 2,
+            max_runtime_seconds: 4,
+            target_timeout_seconds: 1,
+            zgrab_path: path.to_string_lossy().into_owned(),
+            web_content: crate::types::WebContentConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            jarm: crate::types::JarmConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..ServiceDetectionConfig::default()
+        };
+        let ports = vec![
+            open_port("192.0.2.1", 80, "tcp"),
+            open_port("192.0.2.1", 19000, "tcp"),
+            open_port("192.0.2.2", 80, "tcp"),
+        ];
+        let outcome = run(&config, &ports, "ipv4", &AtomicBool::new(false))
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let EngineOutcome::Completed(results) = outcome else {
+            panic!("degraded chunk 0 should allow chunk 1 to complete");
+        };
+        let by_ep: HashMap<_, _> = results
+            .iter()
+            .map(|s| ((s.ip.as_str(), s.port), s))
+            .collect();
+        assert_eq!(by_ep[&("192.0.2.1", 80)].service.as_deref(), Some("http"));
+        assert_eq!(by_ep[&("192.0.2.2", 80)].service.as_deref(), Some("http"));
+        assert_eq!(
+            by_ep[&("192.0.2.1", 19000)]
+                .data
+                .as_ref()
+                .and_then(|d| d.get("service_detection_status"))
+                .and_then(Value::as_str),
+            Some("incomplete")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "manual performance simulation; compares wave count and zgrab2 spawns at /20 scale"]
+    #[cfg(unix)]
+    async fn benchmark_adaptive_slash20_simulation() {
+        use crate::types::ServiceDetectionStrategy;
+        use std::os::unix::fs::PermissionsExt;
+
+        let count_file =
+            std::env::temp_dir().join(format!("scanner-bench-spawns-{}", uuid::Uuid::now_v7()));
+        std::fs::write(&count_file, "").unwrap();
+        let path =
+            std::env::temp_dir().join(format!("scanner-bench-zgrab-{}", uuid::Uuid::now_v7()));
+        // Simulates a realistic /20 (3,548 endpoints, 7 chunks of 512):
+        // - 94% endpoints respond cleanly in Round 1 (HTTP/HTTPS/SSH/etc.)
+        // - 3% endpoints respond in fallback Wave 1 (non-standard MySQL/Redis)
+        // - 3% endpoints are silent/unidentified (tail latency simulated as 200ms per wave
+        //   = 1/50 scale of real 10s target_timeout_seconds).
+        let script = format!(
+            r#"#!/bin/sh
+echo "INFO[0000] started grab at 2026-01-01T00:00:00Z" >&2
+echo 1 >> "{count_file}"
+awk -F',' '
+{{
+  ip=$1; tag=$3; port=$4;
+  if ((port=="80" && tag=="http") || (port=="443" && tag=="https") || (port=="22" && tag=="ssh") || (port=="13306" && tag=="mysql")) {{
+    printf "{{\"ip\":\"%s\",\"data\":{{\"%s\":{{\"status\":\"success\",\"protocol\":\"%s\",\"port\":%s,\"result\":{{\"banner\":\"ok\"}}}}}}}}\n", ip, tag, tag, port;
+  }} else if (port=="19999") {{
+    has_slow=1;
+    printf "{{\"ip\":\"%s\",\"data\":{{\"%s\":{{\"status\":\"io-timeout\",\"protocol\":\"%s\",\"port\":%s,\"result\":{{}}}}}}}}\n", ip, tag, tag, port;
+  }} else {{
+    printf "{{\"ip\":\"%s\",\"data\":{{\"%s\":{{\"status\":\"protocol-error\",\"protocol\":\"%s\",\"port\":%s,\"result\":{{}}}}}}}}\n", ip, tag, tag, port;
+  }}
+}}
+END {{
+  if (has_slow == 1) exit 42;
+}}
+'
+rc=$?
+if [ "$rc" = "42" ]; then
+  sleep 0.2
+fi
+exit 0
+"#,
+            count_file = count_file.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut ports = Vec::with_capacity(3548);
+        for idx in 0..3548usize {
+            let ip = format!("198.51.{}.{}", (idx / 250) % 250, (idx % 250) + 1);
+            let port = match idx % 100 {
+                0..=2 => 19999, // 3% silent/unidentified
+                3..=5 => 13306, // 3% non-standard MySQL (Wave 1 fallback)
+                6..=35 => 22,   // 30% SSH
+                36..=67 => 80,  // 32% HTTP
+                _ => 443,       // 32% HTTPS
+            };
+            ports.push(open_port(&ip, port, "tcp"));
+        }
+
+        let config = ServiceDetectionConfig {
+            enabled: true,
+            strategy: ServiceDetectionStrategy::Adaptive,
+            batch_endpoints: 512,
+            senders: 200,
+            server_rate_limit: 20,
+            connect_timeout_seconds: 1,
+            target_timeout_seconds: 1,
+            zgrab_path: path.to_string_lossy().into_owned(),
+            allowed_tcp_services: ProbeKind::ALL
+                .into_iter()
+                .filter(|p| !p.is_native())
+                .map(|p| p.name().to_owned())
+                .collect(),
+            web_content: crate::types::WebContentConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            jarm: crate::types::JarmConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..ServiceDetectionConfig::default()
+        };
+        let started = Instant::now();
+        let outcome = run(&config, &ports, "ipv4", &AtomicBool::new(false))
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        let spawns = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&count_file);
+
+        let EngineOutcome::Completed(results) = outcome else {
+            panic!("benchmark did not complete");
+        };
+        let identified = results.iter().filter(|r| r.service.is_some()).count();
+        eprintln!(
+            "BENCH_SLASH20 endpoints={} chunks=7 zgrab_spawns={} identified={} elapsed_ms={}",
+            ports.len(),
+            spawns,
+            identified,
+            elapsed_ms
+        );
+        // Previously 7 chunks * ~15 zgrab spawns = 105 spawns (78+ reported);
+        // with wave batching + non-TLS pruning, <= 28 spawns (4/chunk: initial + 2 zgrab waves + modbus).
+        assert!(spawns <= 28, "expected <= 28 zgrab2 spawns, got {spawns}");
+        assert!(
+            identified >= 3400,
+            "expected >= 3400 identified, got {identified}"
+        );
     }
 }
