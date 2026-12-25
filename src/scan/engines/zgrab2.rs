@@ -2793,31 +2793,51 @@ done
         use crate::types::ServiceDetectionStrategy;
         use std::os::unix::fs::PermissionsExt;
 
+        // Bind a real loopback listener for the third endpoint so Wave 2's
+        // native probes reach a local socket and receive EOF/RST instead of
+        // hitting external TCP connect timeouts on CI runners (which would
+        // trip the trailing connect-failure short-circuit before Wave 3).
+        let mut reserved = Vec::new();
+        let (listener, ssh_port) = loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            if port != 44818 {
+                break (listener, port);
+            }
+            reserved.push(listener);
+        };
+        drop(reserved);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
         let path = std::env::temp_dir().join(format!(
             "scanner-rs-fake-adaptive-zgrab2-{}-{}",
             std::process::id(),
             Uuid::now_v7()
         ));
-        std::fs::write(
-            &path,
-            br#"#!/bin/sh
+        let script = format!(
+            r#"#!/bin/sh
 while IFS=',' read -r ip domain tag port; do
-  if [ "$port:$tag" = "13306:mysql" ] || [ "$port:$tag" = "27018:mongodb" ] || [ "$port:$tag" = "22022:ssh" ]; then
+  if [ "$port:$tag" = "13306:mysql" ] || [ "$port:$tag" = "27018:mongodb" ] || [ "$port:$tag" = "{ssh_port}:ssh" ]; then
     status=success
   else
     status=protocol-error
   fi
-  printf '{"ip":"%s","data":{"%s":{"status":"%s","protocol":"%s","port":%s,"result":{"banner":"service identified"}}}}\n' "$ip" "$tag" "$status" "$tag" "$port"
+  printf '{{"ip":"%s","data":{{"%s":{{"status":"%s","protocol":"%s","port":%s,"result":{{"banner":"service identified"}}}}}}}}\n' "$ip" "$tag" "$status" "$tag" "$port"
 done
-"#,
-        )
-        .unwrap();
+"#
+        );
+        std::fs::write(&path, script.as_bytes()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let config = ServiceDetectionConfig {
             enabled: true,
             strategy: ServiceDetectionStrategy::Adaptive,
             zgrab_path: path.to_string_lossy().into_owned(),
+            server_rate_limit: 1000,
             ..ServiceDetectionConfig::default()
         };
         let outcome = run(
@@ -2825,31 +2845,32 @@ done
             &[
                 open_port("192.0.2.20", 13306, "tcp"),
                 open_port("192.0.2.21", 27018, "tcp"),
-                open_port("192.0.2.22", 22022, "tcp"),
+                open_port("127.0.0.1", ssh_port, "tcp"),
             ],
             "ipv4",
             &AtomicBool::new(false),
         )
         .await
         .unwrap();
+        accept_task.abort();
         std::fs::remove_file(&path).unwrap();
 
         let EngineOutcome::Completed(results) = outcome else {
             panic!("service detection must complete");
         };
         assert_eq!(results.len(), 3);
-        assert_eq!(results[0].port, 13306);
-        assert_eq!(results[0].service.as_deref(), Some("mysql"));
-        assert_eq!(results[1].port, 27018);
-        assert_eq!(results[1].service.as_deref(), Some("mongodb"));
-        assert_eq!(results[2].port, 22022);
-        assert_eq!(results[2].service.as_deref(), Some("ssh"));
+        let mysql = results.iter().find(|r| r.port == 13306).unwrap();
+        let mongodb = results.iter().find(|r| r.port == 27018).unwrap();
+        let ssh = results.iter().find(|r| r.port == ssh_port).unwrap();
+        assert_eq!(mysql.service.as_deref(), Some("mysql"));
+        assert_eq!(mongodb.service.as_deref(), Some("mongodb"));
+        assert_eq!(ssh.service.as_deref(), Some("ssh"));
         // 13306 & 27018 confirm in wave 1 (4 initial + 7 wave-1 = 11) and stop
-        // before wave 2/3, while 22022 continues until wave 3 confirms ssh.
-        let wave1_attempts = results[0].data.as_ref().unwrap()["attempt_count"]
+        // before wave 2/3, while ssh_port continues until wave 3 confirms ssh.
+        let wave1_attempts = mysql.data.as_ref().unwrap()["attempt_count"]
             .as_u64()
             .unwrap();
-        let wave3_attempts = results[2].data.as_ref().unwrap()["attempt_count"]
+        let wave3_attempts = ssh.data.as_ref().unwrap()["attempt_count"]
             .as_u64()
             .unwrap();
         assert_eq!(wave1_attempts, 11);
