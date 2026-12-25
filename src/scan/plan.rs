@@ -142,6 +142,9 @@ impl ScanCapabilities {
         }
         if nuclei.enabled {
             profiles.push("vulnerability_scan");
+            if service.enabled {
+                profiles.push("full_scan");
+            }
             stages.push("vulnerability_detection");
         }
         Self {
@@ -210,22 +213,43 @@ impl ScanPlan {
             .validate()
             .map_err(ScannerError::Scan)?;
         if self.version == TRANSPORT_PLAN_VERSION
-            || (self.version == UDP_RANGE_PLAN_VERSION && self.profile == "service_inventory")
+            || (self.version == UDP_RANGE_PLAN_VERSION
+                && matches!(self.profile.as_str(), "service_inventory" | "full_scan"))
         {
-            let valid_stages = matches!(
-                self.stages.as_slice(),
-                [
-                    ScanStageSpec {
-                        kind: ScanStageKind::PortDiscovery,
-                        required: true
-                    },
-                    ScanStageSpec {
-                        kind: ScanStageKind::ServiceDetection,
-                        required: true
-                    },
-                ]
-            );
-            if self.profile != "service_inventory"
+            let valid_stages = match self.profile.as_str() {
+                "service_inventory" => matches!(
+                    self.stages.as_slice(),
+                    [
+                        ScanStageSpec {
+                            kind: ScanStageKind::PortDiscovery,
+                            required: true
+                        },
+                        ScanStageSpec {
+                            kind: ScanStageKind::ServiceDetection,
+                            required: true
+                        },
+                    ]
+                ),
+                "full_scan" => matches!(
+                    self.stages.as_slice(),
+                    [
+                        ScanStageSpec {
+                            kind: ScanStageKind::PortDiscovery,
+                            required: true
+                        },
+                        ScanStageSpec {
+                            kind: ScanStageKind::ServiceDetection,
+                            required: true
+                        },
+                        ScanStageSpec {
+                            kind: ScanStageKind::VulnerabilityDetection,
+                            required: true
+                        },
+                    ]
+                ),
+                _ => false,
+            };
+            if !matches!(self.profile.as_str(), "service_inventory" | "full_scan")
                 || !valid_stages
                 || (self.version == UDP_RANGE_PLAN_VERSION && self.udp_inventory.is_none())
                 || (self.udp_inventory.is_none() && self.tcp_services.is_empty())
@@ -311,7 +335,8 @@ impl ScanPlan {
             || self.required_services.iter().any(|service| {
                 let service = service.as_str();
                 !(LEGACY_TCP_SERVICES.contains(&service)
-                    || (self.profile == "service_inventory" && inventory_only.contains(&service)))
+                    || (matches!(self.profile.as_str(), "service_inventory" | "full_scan")
+                        && inventory_only.contains(&service)))
             })
             || (!self.required_services.is_empty()
                 && !self
@@ -335,6 +360,7 @@ impl ScanPlan {
                 | "port_only"
                 | "service_inventory"
                 | "vulnerability_scan"
+                | "full_scan"
                 | "dns_records"
                 | "dns_cdn_probe"
                 | "dns_ports"
@@ -415,6 +441,18 @@ impl ScanPlan {
             {
                 return Err(ScannerError::Scan(
                     "vulnerability_scan requires port discovery, optional service detection, and required vulnerability detection".into(),
+                ));
+            }
+            "full_scan"
+                if self.stages.len() != 3
+                    || self.stages[0].kind != ScanStageKind::PortDiscovery
+                    || self.stages[1].kind != ScanStageKind::ServiceDetection
+                    || !self.stages[1].required
+                    || self.stages[2].kind != ScanStageKind::VulnerabilityDetection
+                    || !self.stages[2].required =>
+            {
+                return Err(ScannerError::Scan(
+                    "full_scan requires port discovery, required service detection, and required vulnerability detection".into(),
                 ));
             }
             "dns_records" | "dns_cdn_probe"
@@ -632,5 +670,44 @@ mod tests {
                 .stages
                 .contains(&"vulnerability_detection")
         );
+        assert!(!vulnerability_capabilities.profiles.contains(&"full_scan"));
+
+        let full_capabilities =
+            ScanCapabilities::from_config(&service, &DnsConfig::default(), &nuclei);
+        assert!(full_capabilities.profiles.contains(&"full_scan"));
+        assert!(full_capabilities.profiles.contains(&"vulnerability_scan"));
+        assert!(full_capabilities.profiles.contains(&"service_inventory"));
+    }
+
+    #[test]
+    fn validates_full_scan_and_mixed_transport_full_scan_plans() {
+        let mut plan: ScanPlan = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "profile": "full_scan",
+            "stages": [
+                {"type": "port_discovery", "required": true},
+                {"type": "service_detection", "required": true},
+                {"type": "vulnerability_detection", "required": true}
+            ]
+        }))
+        .unwrap();
+        assert!(plan.validate().is_ok());
+        plan.stages[1].required = false;
+        assert!(plan.validate().is_err());
+
+        let mixed: ScanPlan = serde_json::from_value(serde_json::json!({
+            "version": 4,
+            "profile": "full_scan",
+            "tcp_services": ["http", "https"],
+            "required_services": ["dns_udp"],
+            "udp_inventory": {"ports": "53", "skip_open_tcp": true},
+            "stages": [
+                {"type": "port_discovery", "required": true},
+                {"type": "service_detection", "required": true},
+                {"type": "vulnerability_detection", "required": true}
+            ]
+        }))
+        .unwrap();
+        assert!(mixed.validate().is_ok());
     }
 }
