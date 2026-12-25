@@ -43,12 +43,15 @@ pub(crate) enum ProbeKind {
     Mssql,
     Rpcbind,
     ElasticsearchTransport,
+    Nats,
+    Socks5,
+    Rtsp,
 }
 
 impl ProbeKind {
     pub(crate) const AUTOMATIC_PROBE_COUNT: usize = Self::ALL.len();
 
-    pub(crate) const INVENTORY_ONLY: [Self; 7] = [
+    pub(crate) const INVENTORY_ONLY: [Self; 10] = [
         Self::Ldap,
         Self::Ldaps,
         Self::Amqp,
@@ -56,9 +59,12 @@ impl ProbeKind {
         Self::Mssql,
         Self::Rpcbind,
         Self::ElasticsearchTransport,
+        Self::Nats,
+        Self::Socks5,
+        Self::Rtsp,
     ];
 
-    pub(crate) const ALL: [Self; 38] = [
+    pub(crate) const ALL: [Self; 41] = [
         Self::Modbus,
         Self::Enip,
         Self::S7,
@@ -97,9 +103,12 @@ impl ProbeKind {
         Self::Amqp,
         Self::Amqps,
         Self::ElasticsearchTransport,
+        Self::Nats,
+        Self::Socks5,
+        Self::Rtsp,
     ];
 
-    const ADAPTIVE_FALLBACK: [Self; 23] = [
+    const ADAPTIVE_FALLBACK: [Self; 26] = [
         Self::Redis,
         Self::Mysql,
         Self::Postgres,
@@ -107,6 +116,9 @@ impl ProbeKind {
         Self::Mssql,
         Self::Rpcbind,
         Self::ElasticsearchTransport,
+        Self::Nats,
+        Self::Socks5,
+        Self::Rtsp,
         Self::Mqtt,
         Self::Smb,
         Self::Rdp,
@@ -176,6 +188,9 @@ impl ProbeKind {
             Self::Mssql => "mssql",
             Self::Rpcbind => "rpcbind",
             Self::ElasticsearchTransport => "elasticsearch_transport",
+            Self::Nats => "nats",
+            Self::Socks5 => "socks5",
+            Self::Rtsp => "rtsp",
         }
     }
 
@@ -228,6 +243,9 @@ impl ProbeKind {
             Self::Mssql => 1433,
             Self::Rpcbind => 111,
             Self::ElasticsearchTransport => 9300,
+            Self::Nats => 4222,
+            Self::Socks5 => 1080,
+            Self::Rtsp => 554,
         }
     }
 
@@ -262,6 +280,9 @@ impl ProbeKind {
                 | Self::Mssql
                 | Self::Rpcbind
                 | Self::ElasticsearchTransport
+                | Self::Nats
+                | Self::Socks5
+                | Self::Rtsp
         )
     }
 
@@ -668,6 +689,9 @@ fn primary_probe(port: u16) -> ProbeKind {
         11211 => ProbeKind::Memcached,
         27017 => ProbeKind::Mongodb,
         9300 => ProbeKind::ElasticsearchTransport,
+        4222 => ProbeKind::Nats,
+        1080 => ProbeKind::Socks5,
+        554 | 8554 => ProbeKind::Rtsp,
         _ => ProbeKind::Banner,
     }
 }

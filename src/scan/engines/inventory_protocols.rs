@@ -9,6 +9,9 @@ enum Protocol {
     Coap,
     Rpcbind,
     SqlBrowser,
+    Nbns,
+    Sip,
+    MemcachedUdp,
 }
 
 pub(super) struct Request {
@@ -59,6 +62,36 @@ impl Request {
                 bytes
             }
             Protocol::SqlBrowser => vec![0x03], // SSRP unicast discovery.
+            Protocol::Nbns => {
+                // RFC 1002 NBSTAT (*) Node Status Request with random 16-bit transaction ID.
+                let mut bytes = vec![
+                    ids[0], ids[1], 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x20, b'C', b'K',
+                ];
+                bytes.extend_from_slice(&[b'A'; 30]);
+                bytes.extend_from_slice(&[0x00, 0x00, 0x21, 0x00, 0x01]);
+                bytes
+            }
+            Protocol::Sip => {
+                let hex = hex_token(&ids);
+                format!(
+                    "OPTIONS sip:nm@invalid SIP/2.0\r\n\
+                     Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK{hex};rport\r\n\
+                     From: <sip:probe@invalid>;tag={tag}\r\n\
+                     To: <sip:nm@invalid>\r\n\
+                     Call-ID: {hex}@invalid\r\n\
+                     CSeq: 1 OPTIONS\r\n\
+                     Max-Forwards: 0\r\n\
+                     Content-Length: 0\r\n\r\n",
+                    tag = &hex[..8],
+                )
+                .into_bytes()
+            }
+            Protocol::MemcachedUdp => {
+                let mut bytes = vec![ids[0], ids[1], 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+                bytes.extend_from_slice(b"version\r\n");
+                bytes
+            }
         };
         Self {
             protocol,
@@ -73,6 +106,9 @@ impl Request {
             "coap" => Protocol::Coap,
             "rpcbind_udp" => Protocol::Rpcbind,
             "sql_browser" => Protocol::SqlBrowser,
+            "nbns" => Protocol::Nbns,
+            "sip" => Protocol::Sip,
+            "memcached_udp" => Protocol::MemcachedUdp,
             _ => return Ok(None),
         };
         Self::new(protocol).map(Some)
@@ -93,6 +129,9 @@ impl Request {
                     .then(|| json!({"rpcbind_version":4,"confirmation":"null_reply"}))
             }
             Protocol::SqlBrowser => sql_browser_response(response),
+            Protocol::Nbns => nbns_response(response, &self.ids),
+            Protocol::Sip => sip_response(response, &self.ids),
+            Protocol::MemcachedUdp => memcached_udp_response(response, &self.ids),
         }
     }
 }
@@ -263,6 +302,110 @@ fn sql_browser_response(response: &[u8]) -> Option<Value> {
     Some(json!({"instance_count":count,"correlation":"peer_and_receive_window"}))
 }
 
+fn hex_token(ids: &[u8; 8]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in ids {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn nbns_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    if response.len() < 12 || response[..2] != ids[..2] {
+        return None;
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    // Must be a response (QR=1), query opcode (0), and standard RCODE (0..=5).
+    if flags & 0x8000 == 0 || (flags & 0x7800) != 0 {
+        return None;
+    }
+    let rcode = flags & 0x000f;
+    if rcode > 5 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]);
+    let ancount = u16::from_be_bytes([response[6], response[7]]);
+    if qdcount > 1 || (rcode == 0 && ancount == 0) {
+        return None;
+    }
+    // Reject verbatim echo of our query or truncated answer without NBSTAT RR.
+    if rcode == 0 && response.len() < 57 {
+        return None;
+    }
+    Some(json!({
+        "confirmation": "node_status_reply",
+        "rcode": rcode,
+        "answer_count": ancount
+    }))
+}
+
+fn sip_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    let text = std::str::from_utf8(response).ok()?;
+    let header_block = text.split("\r\n\r\n").next()?;
+    let mut lines = header_block.split("\r\n");
+    let status_line = lines.next()?;
+    let rest = status_line.strip_prefix("SIP/2.0 ")?;
+    let status_code: u16 = rest
+        .split_whitespace()
+        .next()
+        .and_then(|code| (code.len() == 3).then(|| code.parse().ok()).flatten())
+        .filter(|code| (100..=699).contains(code))?;
+    let expected_call_id = format!("{}@invalid", hex_token(ids));
+    let mut matched_call_id = false;
+    let mut matched_cseq = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = value.trim();
+        if (key.eq_ignore_ascii_case("call-id") || key.eq_ignore_ascii_case("i"))
+            && val == expected_call_id
+        {
+            matched_call_id = true;
+        } else if key.eq_ignore_ascii_case("cseq") && val == "1 OPTIONS" {
+            matched_cseq = true;
+        }
+    }
+    (matched_call_id && matched_cseq).then(|| {
+        json!({
+            "confirmation": "options_response",
+            "sip_version": "2.0",
+            "status_code": status_code
+        })
+    })
+}
+
+fn memcached_udp_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    if response.len() < 16 || response[..2] != ids[..2] {
+        return None;
+    }
+    let seq = u16::from_be_bytes([response[2], response[3]]);
+    let total = u16::from_be_bytes([response[4], response[5]]);
+    let reserved = u16::from_be_bytes([response[6], response[7]]);
+    if seq != 0 || total == 0 || reserved != 0 {
+        return None;
+    }
+    let payload = std::str::from_utf8(&response[8..]).ok()?;
+    let version = payload
+        .strip_prefix("VERSION ")?
+        .strip_suffix("\r\n")?
+        .trim();
+    if version.is_empty()
+        || version.len() > 64
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+    {
+        return None;
+    }
+    Some(json!({
+        "confirmation": "version_reply",
+        "server_version": version
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +528,50 @@ mod tests {
         reply[5] = b'r';
         reply[1] ^= 1;
         assert!(sql_browser_response(&reply).is_none());
+    }
+
+    #[test]
+    fn nbns_requires_matching_tx_id_and_response_flags() {
+        let request = Request::with_ids(Protocol::Nbns, [0xab, 0xcd, 0, 0, 0, 0, 0, 0]);
+        assert!(request.identify(&request.bytes).is_none());
+        let mut reply = vec![0xab, 0xcd, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+        reply.extend_from_slice(&[0u8; 50]);
+        let parsed = request.identify(&reply).unwrap();
+        assert_eq!(parsed["confirmation"], "node_status_reply");
+        assert_eq!(parsed["rcode"], 0);
+        assert_eq!(parsed["answer_count"], 1);
+        reply[0] ^= 1;
+        assert!(request.identify(&reply).is_none());
+    }
+
+    #[test]
+    fn sip_requires_correlated_call_id_and_cseq() {
+        let request = Request::with_ids(Protocol::Sip, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(
+            std::str::from_utf8(&request.bytes)
+                .unwrap()
+                .contains(";rport\r\n")
+        );
+        let token = hex_token(&request.ids);
+        let valid = format!(
+            "SIP/2.0 200 OK\r\nCall-ID: {token}@invalid\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n"
+        );
+        let parsed = request.identify(valid.as_bytes()).unwrap();
+        assert_eq!(parsed["status_code"], 200);
+        assert!(request.identify(&request.bytes).is_none());
+        let wrong_call = valid.replace(&token, "0000000000000000");
+        assert!(request.identify(wrong_call.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn memcached_udp_validates_frame_header_and_version_reply() {
+        let request = Request::with_ids(Protocol::MemcachedUdp, [0x12, 0x34, 0, 0, 0, 0, 0, 0]);
+        assert!(request.identify(&request.bytes).is_none());
+        let mut reply = vec![0x12, 0x34, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        reply.extend_from_slice(b"VERSION 1.6.38\r\n");
+        let parsed = request.identify(&reply).unwrap();
+        assert_eq!(parsed["server_version"], "1.6.38");
+        reply[0] ^= 1;
+        assert!(request.identify(&reply).is_none());
     }
 }

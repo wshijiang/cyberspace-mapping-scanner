@@ -104,7 +104,13 @@ async fn handshake(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
     match attempt.probe {
-        ProbeKind::Ldap | ProbeKind::Amqp | ProbeKind::Mssql | ProbeKind::Rpcbind => {
+        ProbeKind::Ldap
+        | ProbeKind::Amqp
+        | ProbeKind::Mssql
+        | ProbeKind::Rpcbind
+        | ProbeKind::Nats
+        | ProbeKind::Socks5
+        | ProbeKind::Rtsp => {
             super::tcp_inventory::handshake(&mut stream, attempt.probe, config.max_result_bytes)
                 .await
                 .map(|result| (None, result))

@@ -22,6 +22,9 @@ pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ProbeKind::Amqp | ProbeKind::Amqps => amqp(stream, limit).await,
         ProbeKind::Mssql => tds(stream, limit).await,
         ProbeKind::Rpcbind => rpcbind(stream, limit).await,
+        ProbeKind::Nats => nats(stream, limit).await,
+        ProbeKind::Socks5 => socks5(stream, limit).await,
+        ProbeKind::Rtsp => rtsp(stream, limit).await,
         _ => Err(invalid()),
     }
 }
@@ -257,6 +260,163 @@ async fn rpcbind<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+async fn read_line_bounded<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit.min(512));
+    let mut byte = [0u8; 1];
+    while buf.len() < limit {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n") {
+            return Ok(buf);
+        }
+    }
+    Err(invalid())
+}
+
+async fn nats<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    let line = read_line_bounded(stream, limit.min(4096)).await?;
+    let text = std::str::from_utf8(&line).map_err(|_| invalid())?;
+    let json_text = text
+        .strip_prefix("INFO ")
+        .and_then(|s| s.strip_suffix("\r\n"))
+        .ok_or_else(invalid)?;
+    let info: Value = serde_json::from_str(json_text).map_err(|_| invalid())?;
+    let obj = info.as_object().ok_or_else(invalid)?;
+    let server_id = obj
+        .get("server_id")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(invalid)?;
+    let _ = server_id;
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        })
+        .ok_or_else(invalid)?;
+    let proto = obj
+        .get("proto")
+        .and_then(Value::as_u64)
+        .filter(|v| *v <= 10)
+        .ok_or_else(invalid)?;
+    let max_payload = obj
+        .get("max_payload")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+        .ok_or_else(invalid)?;
+    let _ = max_payload;
+    Ok(json!({
+        "confirmation": "server_info",
+        "protocol_version": proto,
+        "server_version": version
+    }))
+}
+
+async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    _limit: usize,
+) -> io::Result<Value> {
+    // RFC 1928 method selection: version 5, 1 method (0x00 no auth). Never sends CONNECT.
+    stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut reply = [0u8; 3];
+    let first = stream.read(&mut reply[..2]).await?;
+    let total = if first == 1 {
+        1 + stream.read(&mut reply[1..2]).await?
+    } else {
+        first
+    };
+    if total != 2 || reply[0] != 0x05 {
+        return Err(invalid());
+    }
+    let auth_method = match reply[1] {
+        0x00 => "no_auth",
+        0x01 => "gssapi",
+        0x02 => "username_password",
+        0xff => "no_acceptable_methods",
+        _ => return Err(invalid()),
+    };
+    Ok(json!({
+        "confirmation": "method_selection",
+        "socks_version": 5,
+        "auth_method": auth_method
+    }))
+}
+
+async fn rtsp<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    let mut rand = [0u8; 2];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand)
+        .map_err(|_| io::Error::other("platform random source unavailable"))?;
+    let cseq = (u16::from_be_bytes(rand) % 60_000) + 1;
+    let request = format!("OPTIONS * RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut raw = Vec::with_capacity(512);
+    let max_bytes = limit.min(4096);
+    let mut chunk = [0u8; 256];
+    while raw.len() < max_bytes {
+        let want = (max_bytes - raw.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+    let header_block = text.split("\r\n\r\n").next().ok_or_else(invalid)?;
+    let mut lines = header_block.split("\r\n");
+    let status_line = lines.next().ok_or_else(invalid)?;
+    let (rtsp_version, rest) = if let Some(rest) = status_line.strip_prefix("RTSP/1.0 ") {
+        ("1.0", rest)
+    } else if let Some(rest) = status_line.strip_prefix("RTSP/2.0 ") {
+        ("2.0", rest)
+    } else {
+        return Err(invalid());
+    };
+    let status_code: u16 = rest
+        .split_whitespace()
+        .next()
+        .and_then(|code| (code.len() == 3).then(|| code.parse().ok()).flatten())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or_else(invalid)?;
+    let mut matched_cseq = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("cseq")
+            && value.trim() == cseq.to_string()
+        {
+            matched_cseq = true;
+            break;
+        }
+    }
+    if !matched_cseq {
+        return Err(invalid());
+    }
+    Ok(json!({
+        "confirmation": "options_response",
+        "rtsp_version": rtsp_version,
+        "status_code": status_code
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +533,96 @@ mod tests {
             });
             let result = handshake(&mut client, ProbeKind::Amqp, 8192).await;
             assert_eq!(result.is_ok(), valid);
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn nats_confirms_server_info_without_leaking_server_id() {
+        let valid = b"INFO {\"server_id\":\"PRIVATE_ID\",\"version\":\"2.15.4\",\"proto\":1,\"max_payload\":1048576}\r\n";
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let peer = tokio::spawn(async move {
+            server.write_all(valid).await.unwrap();
+        });
+        let result = handshake(&mut client, ProbeKind::Nats, 8192).await.unwrap();
+        assert_eq!(result["confirmation"], "server_info");
+        assert_eq!(result["protocol_version"], 1);
+        assert_eq!(result["server_version"], "2.15.4");
+        assert!(!result.to_string().contains("PRIVATE_ID"));
+        peer.await.unwrap();
+
+        for invalid_payload in [
+            &b"HTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"INFO {}\r\n"[..],
+            &b"INFO {\"server_id\":\"x\",\"version\":\"bad ver\",\"proto\":1,\"max_payload\":1}\r\n"[..],
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let payload = invalid_payload.to_vec();
+            let peer = tokio::spawn(async move {
+                server.write_all(&payload).await.unwrap();
+            });
+            assert!(handshake(&mut client, ProbeKind::Nats, 8192).await.is_err());
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_confirms_method_selection_and_rejects_other_bytes() {
+        for (reply, expected) in [
+            ([0x05u8, 0x00].as_slice(), Some("no_auth")),
+            ([0x05u8, 0x02].as_slice(), Some("username_password")),
+            ([0x05u8, 0xff].as_slice(), Some("no_acceptable_methods")),
+            ([0x04u8, 0x00].as_slice(), None),
+            ([0x05u8, 0x10].as_slice(), None),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64);
+            let bytes = reply.to_vec();
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 3];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req, [0x05, 0x01, 0x00]);
+                server.write_all(&bytes).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::Socks5, 8192).await;
+            match expected {
+                Some(method) => assert_eq!(result.unwrap()["auth_method"], method),
+                None => assert!(result.is_err()),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rtsp_requires_matching_cseq_and_status_line() {
+        for valid_cseq in [true, false] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                let n = server.read(&mut buf).await.unwrap();
+                let req = std::str::from_utf8(&buf[..n]).unwrap();
+                let cseq = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("CSeq: "))
+                    .unwrap()
+                    .trim();
+                let reply_cseq = if valid_cseq {
+                    cseq.to_owned()
+                } else {
+                    "999999".to_owned()
+                };
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {reply_cseq}\r\nPublic: OPTIONS, DESCRIBE\r\n\r\n"
+                );
+                server.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::Rtsp, 8192).await;
+            if valid_cseq {
+                let value = result.unwrap();
+                assert_eq!(value["rtsp_version"], "1.0");
+                assert_eq!(value["status_code"], 200);
+            } else {
+                assert!(result.is_err());
+            }
             peer.await.unwrap();
         }
     }

@@ -17,7 +17,7 @@ use tokio::{
     time::{Duration, Instant, sleep, timeout_at},
 };
 
-pub(crate) const INVENTORY_SERVICES: [&str; 13] = [
+pub(crate) const INVENTORY_SERVICES: [&str; 16] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -31,6 +31,9 @@ pub(crate) const INVENTORY_SERVICES: [&str; 13] = [
     "quic",
     "dtls",
     "tftp",
+    "nbns",
+    "sip",
+    "memcached_udp",
 ];
 
 pub(crate) fn uses_tls(service: &str) -> bool {
@@ -475,6 +478,7 @@ async fn run_endpoints(
                     "dns_udp" => "dns",
                     "enip_udp" => "enip",
                     "rpcbind_udp" => "rpcbind",
+                    "memcached_udp" => "memcached",
                     name => name,
                 };
                 let result = super::zgrab2::bounded_detail(
@@ -843,5 +847,97 @@ mod tests {
         drop(journal);
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Docker/local service endpoints via NM_LIVE_SERVICE_* env vars"]
+    async fn live_docker_tcp_and_udp_probes_confirm_real_services() {
+        use crate::scan::detection::{ProbeAttempt, ProbeKind};
+        let config = ServiceDetectionConfig::default();
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        // Live TCP services (e.g. nats:alpine, serjs/go-socks5-proxy, bluenviron/mediamtx)
+        for (env_key, probe, expected_key) in [
+            ("NM_LIVE_NATS_PORT", ProbeKind::Nats, "server_version"),
+            ("NM_LIVE_SOCKS5_PORT", ProbeKind::Socks5, "auth_method"),
+            ("NM_LIVE_RTSP_PORT", ProbeKind::Rtsp, "status_code"),
+        ] {
+            let port: u16 = std::env::var(env_key)
+                .unwrap_or_else(|_| panic!("missing {env_key}"))
+                .parse()
+                .expect("valid port");
+            let ev = super::super::native::probe(
+                &ProbeAttempt {
+                    ip: "127.0.0.1".into(),
+                    port,
+                    probe,
+                },
+                &config,
+                deadline,
+            )
+            .await;
+            eprintln!(
+                "LIVE TCP CHECK {}: status={} detail={}",
+                probe.name(),
+                ev.status,
+                ev.detail
+            );
+            assert_eq!(ev.status, "success", "TCP probe {} failed", probe.name());
+            assert!(
+                ev.detail["result"].get(expected_key).is_some(),
+                "missing {expected_key} in {:?}",
+                ev.detail
+            );
+        }
+
+        // Live UDP services (e.g. memcached:alpine -U 11211, live NBNS, live SIP)
+        for (env_key, service, expected_service, expected_key) in [
+            (
+                "NM_LIVE_MEMCACHED_UDP_PORT",
+                "memcached_udp",
+                "memcached",
+                "server_version",
+            ),
+            ("NM_LIVE_NBNS_PORT", "nbns", "nbns", "rcode"),
+            ("NM_LIVE_SIP_PORT", "sip", "sip", "status_code"),
+        ] {
+            let port: u16 = std::env::var(env_key)
+                .unwrap_or_else(|_| panic!("missing {env_key}"))
+                .parse()
+                .expect("valid port");
+            let udp_ports = targets(&TargetParams {
+                ip: "127.0.0.1".into(),
+                port: port.to_string(),
+                rate: 1,
+                address_family: "ipv4".into(),
+            })
+            .unwrap();
+            let udp_cfg = ServiceDetectionConfig {
+                required_services: vec![service.into()],
+                max_runtime_seconds: 10,
+                target_timeout_seconds: 5,
+                server_rate_limit: 5,
+                ..Default::default()
+            };
+            let outcome = run(&udp_cfg, &udp_ports, &AtomicBool::new(false), None)
+                .await
+                .unwrap();
+            let EngineOutcome::Completed(observations) = outcome else {
+                panic!("UDP {service} did not complete");
+            };
+            eprintln!("LIVE UDP CHECK {service}: observations={observations:?}");
+            assert_eq!(observations.len(), 1, "UDP {service} did not match");
+            assert_eq!(observations[0].service.as_deref(), Some(expected_service));
+            assert!(
+                observations[0]
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .pointer(&format!("/evidence/0/result/{expected_key}"))
+                    .is_some(),
+                "missing {expected_key} in {:?}",
+                observations[0].data
+            );
+        }
     }
 }
