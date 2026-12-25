@@ -3,9 +3,14 @@ use crate::types::AssignedTask;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const USER_AGENT: &str = "Scanner/1.0";
+const HEARTBEAT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) enum FetchTaskOutcome {
     Task(Box<AssignedTask>),
@@ -13,11 +18,55 @@ pub(crate) enum FetchTaskOutcome {
     RecoveryRequired,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClientSpec {
+    verify_tls: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    local_http: bool,
+    pool_idle_timeout: Option<Duration>,
+    http2_keep_alive_interval: Option<Duration>,
+    http2_keep_alive_timeout: Option<Duration>,
+    http2_keep_alive_while_idle: bool,
+}
+
+impl ClientSpec {
+    fn build_client(&self) -> Result<Client, ServerError> {
+        let mut builder = Client::builder()
+            .user_agent(USER_AGENT)
+            .danger_accept_invalid_certs(!self.verify_tls)
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.request_timeout);
+        if let Some(pool_idle_timeout) = self.pool_idle_timeout {
+            builder = builder.pool_idle_timeout(pool_idle_timeout);
+        }
+        if let Some(interval) = self.http2_keep_alive_interval {
+            builder = builder.http2_keep_alive_interval(interval);
+        }
+        if let Some(timeout) = self.http2_keep_alive_timeout {
+            builder = builder.http2_keep_alive_timeout(timeout);
+        }
+        if self.http2_keep_alive_while_idle {
+            builder = builder.http2_keep_alive_while_idle(true);
+        }
+        if self.local_http {
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        }
+        builder
+            .build()
+            .map_err(|error| ServerError::ClientBuild(error.to_string()))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ServerHttpClient {
-    client: Client,
+    client: Arc<Mutex<Client>>,
+    generation: Arc<AtomicU64>,
+    spec: Arc<ClientSpec>,
     runtime_token: String,
-    failed_operations: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
+    failed_operations: Arc<Mutex<std::collections::HashSet<&'static str>>>,
 }
 
 impl ServerHttpClient {
@@ -25,12 +74,37 @@ impl ServerHttpClient {
         scanner: &crate::types::ScannerConfig,
         token: String,
     ) -> Result<Self, ServerError> {
-        Self::build(
-            scanner.verify_tls,
+        Self::from_spec(
+            ClientSpec {
+                verify_tls: scanner.verify_tls,
+                connect_timeout: Duration::from_secs(scanner.connect_timeout_seconds),
+                request_timeout: Duration::from_secs(scanner.request_timeout_seconds),
+                local_http: scanner.local_http(),
+                pool_idle_timeout: None,
+                http2_keep_alive_interval: Some(HTTP2_KEEP_ALIVE_INTERVAL),
+                http2_keep_alive_timeout: Some(HTTP2_KEEP_ALIVE_TIMEOUT),
+                http2_keep_alive_while_idle: true,
+            },
             token,
-            Duration::from_secs(scanner.connect_timeout_seconds),
-            Duration::from_secs(scanner.request_timeout_seconds),
-            scanner.local_http(),
+        )
+    }
+
+    pub(crate) fn for_heartbeat(
+        scanner: &crate::types::ScannerConfig,
+        token: String,
+    ) -> Result<Self, ServerError> {
+        Self::from_spec(
+            ClientSpec {
+                verify_tls: scanner.verify_tls,
+                connect_timeout: Duration::from_secs(scanner.connect_timeout_seconds),
+                request_timeout: Duration::from_secs(scanner.request_timeout_seconds),
+                local_http: scanner.local_http(),
+                pool_idle_timeout: Some(HEARTBEAT_POOL_IDLE_TIMEOUT),
+                http2_keep_alive_interval: Some(HTTP2_KEEP_ALIVE_INTERVAL),
+                http2_keep_alive_timeout: Some(HTTP2_KEEP_ALIVE_TIMEOUT),
+                http2_keep_alive_while_idle: true,
+            },
+            token,
         )
     }
 
@@ -41,40 +115,95 @@ impl ServerHttpClient {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, ServerError> {
-        Self::build(
-            verify_tls,
+        Self::from_spec(
+            ClientSpec {
+                verify_tls,
+                connect_timeout,
+                request_timeout,
+                local_http: false,
+                pool_idle_timeout: Some(HEARTBEAT_POOL_IDLE_TIMEOUT),
+                http2_keep_alive_interval: Some(HTTP2_KEEP_ALIVE_INTERVAL),
+                http2_keep_alive_timeout: Some(HTTP2_KEEP_ALIVE_TIMEOUT),
+                http2_keep_alive_while_idle: true,
+            },
             runtime_token,
-            connect_timeout,
-            request_timeout,
-            false,
         )
     }
 
-    fn build(
-        verify_tls: bool,
-        runtime_token: String,
-        connect_timeout: Duration,
-        request_timeout: Duration,
-        local_http: bool,
-    ) -> Result<Self, ServerError> {
-        let mut builder = Client::builder()
-            .user_agent(USER_AGENT)
-            .danger_accept_invalid_certs(!verify_tls)
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout);
-        if local_http {
-            builder = builder
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none());
-        }
-        let client = builder
-            .build()
-            .map_err(|error| ServerError::ClientBuild(error.to_string()))?;
+    fn from_spec(spec: ClientSpec, runtime_token: String) -> Result<Self, ServerError> {
+        let client = spec.build_client()?;
         Ok(Self {
-            client,
+            client: Arc::new(Mutex::new(client)),
+            generation: Arc::new(AtomicU64::new(0)),
+            spec: Arc::new(spec),
             runtime_token,
             failed_operations: Default::default(),
         })
+    }
+
+    fn current_client(&self) -> (Client, u64) {
+        let guard = self
+            .client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.clone(), self.generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn reset_connections(&self, reason: &'static str, operation: &'static str) {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.reset_connections_if_generation(generation, reason, operation);
+    }
+
+    pub(crate) fn reset_if_connection_error(&self, error: &ServerError) {
+        if is_connection_reset_error(error) {
+            self.reset_connections(error.code(), error.operation());
+        }
+    }
+
+    fn reset_connections_if_generation(
+        &self,
+        expected_generation: u64,
+        reason: &'static str,
+        operation: &'static str,
+    ) {
+        if self.generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let fresh = match self.spec.build_client() {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(
+                    event = "ServerHttpClientResetFailed",
+                    operation,
+                    reason,
+                    error = %error,
+                    "failed to rebuild server HTTP client; keeping existing client"
+                );
+                return;
+            }
+        };
+        let mut guard = self
+            .client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        *guard = fresh;
+        let next_generation = expected_generation.saturating_add(1);
+        self.generation.store(next_generation, Ordering::Release);
+        tracing::info!(
+            event = "ServerHttpClientReset",
+            operation,
+            reason,
+            generation = next_generation,
+            "rebuilt server HTTP client to establish a fresh connection"
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub(crate) async fn get(
@@ -82,8 +211,10 @@ impl ServerHttpClient {
         url: &str,
         operation: &'static str,
     ) -> Result<Response, ServerError> {
+        let (client, generation) = self.current_client();
         self.execute(
-            self.client.get(url).bearer_auth(&self.runtime_token),
+            client.get(url).bearer_auth(&self.runtime_token),
+            generation,
             operation,
         )
         .await
@@ -95,11 +226,13 @@ impl ServerHttpClient {
         payload: &T,
         operation: &'static str,
     ) -> Result<Response, ServerError> {
+        let (client, generation) = self.current_client();
         self.execute(
-            self.client
+            client
                 .post(url)
                 .bearer_auth(&self.runtime_token)
                 .json(payload),
+            generation,
             operation,
         )
         .await
@@ -112,12 +245,14 @@ impl ServerHttpClient {
         headers: HeaderMap,
         operation: &'static str,
     ) -> Result<Response, ServerError> {
+        let (client, generation) = self.current_client();
         self.execute(
-            self.client
+            client
                 .post(url)
                 .bearer_auth(&self.runtime_token)
                 .headers(headers)
                 .json(payload),
+            generation,
             operation,
         )
         .await
@@ -126,12 +261,18 @@ impl ServerHttpClient {
     async fn execute(
         &self,
         request: RequestBuilder,
+        generation: u64,
         operation: &'static str,
     ) -> Result<Response, ServerError> {
         let result = request
             .send()
             .await
             .map_err(|error| request_error(error, operation));
+        if let Err(ref error) = result
+            && is_connection_reset_error(error)
+        {
+            self.reset_connections_if_generation(generation, error.code(), operation);
+        }
         if !operation.contains("diagnostic")
             && let Ok(mut failed) = self.failed_operations.lock()
         {
@@ -164,17 +305,26 @@ impl ServerHttpClient {
         url: &str,
         bytes: Vec<u8>,
     ) -> Result<Response, ServerError> {
+        let (client, generation) = self.current_client();
         self.execute(
-            self.client
+            client
                 .put(url)
                 .bearer_auth(&self.runtime_token)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .timeout(Duration::from_secs(60))
                 .body(bytes),
+            generation,
             "upload diagnostic log chunk",
         )
         .await
     }
+}
+
+fn is_connection_reset_error(error: &ServerError) -> bool {
+    matches!(
+        error,
+        ServerError::Timeout { .. } | ServerError::Connect { .. } | ServerError::Transport { .. }
+    )
 }
 
 pub(crate) async fn fetch_task(
@@ -207,7 +357,13 @@ async fn fetch_task_from_endpoint(
     }
     match status {
         StatusCode::OK => {
-            let task = response_json::<AssignedTask>(response, operation).await?;
+            let task = match response_json::<AssignedTask>(response, operation).await {
+                Ok(task) => task,
+                Err(error) => {
+                    client.reset_if_connection_error(&error);
+                    return Err(error);
+                }
+            };
             tracing::debug!(
                 task_id = %task.task_id,
                 target_count = task.task_target.len(),
@@ -671,5 +827,190 @@ mod tests {
             task_outcome_without_body(StatusCode::NOT_FOUND, false),
             Some(FetchTaskOutcome::NoTask)
         ));
+    }
+
+    #[tokio::test]
+    async fn reset_connections_replaces_pooled_idle_connection() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = accepts.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        if reader
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = test_client();
+        let url = format!("http://{address}/");
+        assert_eq!(client.client_generation(), 0);
+
+        // Two healthy requests reuse the same pooled connection.
+        let r1 = client.get(&url, "send heartbeat").await.unwrap();
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), b"{}");
+        let r2 = client.get(&url, "send heartbeat").await.unwrap();
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), b"{}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Resetting the client forces a brand-new connection on the next request.
+        client.reset_connections("manual_test", "send heartbeat");
+        assert_eq!(client.client_generation(), 1);
+        let r3 = client.get(&url, "send heartbeat").await.unwrap();
+        assert_eq!(r3.bytes().await.unwrap().as_ref(), b"{}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_rebuilds_client_and_reconnects_on_next_request() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = accepts.clone();
+        let server = tokio::spawn(async move {
+            // Connection #1: replies to first request, stalls on second request.
+            let (socket1, _) = listener.accept().await.unwrap();
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            let conn1 = tokio::spawn(async move {
+                let mut reader = BufReader::new(socket1);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+                // Read second request headers and then stall without replying.
+                line.clear();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+
+            // Connection #2: accepts the reconnected request and responds immediately.
+            let (socket2, _) = listener.accept().await.unwrap();
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(socket2);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            conn1.abort();
+        });
+
+        let client = ServerHttpClient::new(
+            true,
+            "token".into(),
+            Duration::from_millis(500),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let url = format!("http://{address}/");
+
+        let ok1 = client.get(&url, "send heartbeat").await.unwrap();
+        assert_eq!(ok1.bytes().await.unwrap().as_ref(), b"{}");
+        assert_eq!(client.client_generation(), 0);
+
+        let err = client.get(&url, "send heartbeat").await.unwrap_err();
+        assert!(matches!(err, ServerError::Timeout { .. }));
+        assert_eq!(client.client_generation(), 1);
+
+        let ok2 = client.get(&url, "send heartbeat").await.unwrap();
+        assert_eq!(ok2.bytes().await.unwrap().as_ref(), b"{}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn heartbeat_and_scanner_clients_enable_http2_keep_alive() {
+        let scanner: crate::types::ScannerConfig = toml_edit::de::from_str(
+            r#"
+            c_server = "127.0.0.1"
+            c_port = 9999
+            rate = 1000
+            "#,
+        )
+        .unwrap();
+        let main_client = ServerHttpClient::for_scanner(&scanner, "tok".into()).unwrap();
+        let hb_client = ServerHttpClient::for_heartbeat(&scanner, "tok".into()).unwrap();
+
+        assert_eq!(
+            main_client.spec.http2_keep_alive_interval,
+            Some(super::HTTP2_KEEP_ALIVE_INTERVAL)
+        );
+        assert_eq!(
+            main_client.spec.http2_keep_alive_timeout,
+            Some(super::HTTP2_KEEP_ALIVE_TIMEOUT)
+        );
+        assert!(main_client.spec.http2_keep_alive_while_idle);
+
+        assert_eq!(
+            hb_client.spec.pool_idle_timeout,
+            Some(super::HEARTBEAT_POOL_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            hb_client.spec.http2_keep_alive_interval,
+            Some(super::HTTP2_KEEP_ALIVE_INTERVAL)
+        );
+        assert_eq!(
+            hb_client.spec.http2_keep_alive_timeout,
+            Some(super::HTTP2_KEEP_ALIVE_TIMEOUT)
+        );
+        assert!(hb_client.spec.http2_keep_alive_while_idle);
     }
 }

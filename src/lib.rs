@@ -616,8 +616,10 @@ async fn run(cli: Cli, logging_guard: &crate::logging::LoggingGuard) -> Result<(
             "scanner startup checks passed"
         );
     }
+    let heartbeat_http_client =
+        ServerHttpClient::for_heartbeat(&cfg.scanner, cfg.scanner.runtime_token.clone())?;
     let heartbeat_client = HeartbeatClient::new(
-        server_client.clone(),
+        heartbeat_http_client,
         HeartbeatEndpoints {
             heartbeat: cfg.scanner.heartbeat_url(),
             failure: cfg.scanner.task_failure_url(),
@@ -999,6 +1001,7 @@ fn spawn_heartbeat(
                 tokio::select! {
                     result = client.send(active_task_id, false) => result,
                     _ = sleep(remaining) => {
+                        client.reset_connections("lease_safety_deadline_cancelled_heartbeat");
                         active_task.request_lease_lost(task_id).await;
                         continue;
                     }

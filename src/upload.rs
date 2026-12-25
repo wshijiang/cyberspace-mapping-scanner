@@ -37,7 +37,10 @@ impl Uploader {
         if !status.is_success() {
             return Err(response_error(response, "upload results").await);
         }
-        drain_acknowledgement(response, "upload results").await?;
+        if let Err(error) = drain_acknowledgement(response, "upload results").await {
+            self.client.reset_if_connection_error(&error);
+            return Err(error);
+        }
         tracing::info!(
             event = "ResultBatchUploaded",
             elapsed_ms = started.elapsed().as_millis(),

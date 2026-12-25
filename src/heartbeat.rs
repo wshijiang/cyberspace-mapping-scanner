@@ -383,6 +383,10 @@ impl HeartbeatClient {
         self
     }
 
+    pub(crate) fn reset_connections(&self, reason: &'static str) {
+        self.client.reset_connections(reason, "send heartbeat");
+    }
+
     pub(crate) async fn maintenance_status(&self) -> Result<MaintenanceInfo, ScannerError> {
         let response = self
             .client
@@ -394,7 +398,13 @@ impl HeartbeatClient {
                 .into());
         }
         let response: MaintenanceProbeResponse =
-            response_json(response, "check system maintenance").await?;
+            match response_json(response, "check system maintenance").await {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.client.reset_if_connection_error(&error);
+                    return Err(error.into());
+                }
+            };
         if !response.success {
             return Err(ServerError::InvalidResponse {
                 operation: "check system maintenance",
@@ -487,7 +497,13 @@ impl HeartbeatClient {
         let latency = parse_latency_response(response.headers(), probe_id, elapsed);
         tracing::debug!(status = %response.status(), state, "heartbeat endpoint responded");
         if response.status().is_success() {
-            let response = response_json(response, "send heartbeat").await?;
+            let response = match response_json(response, "send heartbeat").await {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.client.reset_if_connection_error(&error);
+                    return Err(error.into());
+                }
+            };
             if let Some(latency) = &latency {
                 tracing::debug!(
                     rtt_ms = latency.rtt_us as f64 / 1_000.0,
