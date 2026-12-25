@@ -7,6 +7,25 @@ pub(crate) enum ScanObservation {
     Service(ServiceObservation),
     Dns(DnsObservation),
     Vulnerability(VulnerabilityObservation),
+    DomainEndpoint(DomainEndpointObservation),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DomainEndpointObservation {
+    pub(crate) domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sni: Option<String>,
+    pub(crate) scheme: String,
+    pub(crate) ip: String,
+    pub(crate) port: u16,
+    pub(crate) protocol: String,
+    pub(crate) service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) http_status_code: Option<u16>,
+    pub(crate) banner: Option<String>,
+    pub(crate) source: String,
+    pub(crate) data: Option<Value>,
+    pub(crate) observed_at: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -138,6 +157,10 @@ impl ScanObservation {
                 item.template_id,
                 item.matcher_name.as_deref().unwrap_or(""),
                 item.matched_at
+            ),
+            Self::DomainEndpoint(item) => format!(
+                "domain_endpoint|{}|{}|{}|{}|{}",
+                item.domain, item.scheme, item.port, item.ip, item.source
             ),
         }
     }

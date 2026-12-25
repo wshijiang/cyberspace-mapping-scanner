@@ -281,7 +281,7 @@ impl Registry {
                     ScanStageKind::PortDiscovery => {
                         crate::scan::validate_scanner_binary(path.to_str().unwrap())?
                     }
-                    ScanStageKind::ServiceDetection => {
+                    ScanStageKind::ServiceDetection | ScanStageKind::DomainProbe => {
                         crate::scan::validate_zgrab_binary(path.to_str().unwrap())?
                     }
                     ScanStageKind::VulnerabilityDetection => {

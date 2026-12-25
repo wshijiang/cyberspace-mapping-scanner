@@ -1231,6 +1231,7 @@ mod tests {
             .map(|module| ProbeEvidence {
                 ip: endpoint.ip.clone(),
                 port: endpoint.port,
+                domain: None,
                 module: module.into(),
                 status: "success".into(),
                 banner: None,

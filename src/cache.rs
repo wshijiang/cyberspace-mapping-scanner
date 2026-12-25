@@ -111,6 +111,17 @@ impl CacheManager {
         upload_batch_ranges(&self.observations, scanner_id, task_id, upload_id)
     }
 
+    fn batch_protocol_version(observations: &[ScanObservation]) -> u16 {
+        if observations
+            .iter()
+            .any(|item| matches!(item, ScanObservation::DomainEndpoint(_)))
+        {
+            4
+        } else {
+            RESULT_PROTOCOL_VERSION
+        }
+    }
+
     pub(crate) fn batch_at(
         &self,
         scanner_id: Uuid,
@@ -120,8 +131,9 @@ impl CacheManager {
         let Some(range) = ranges.get(index as usize) else {
             return Ok(None);
         };
+        let slice = &self.observations[range.clone()];
         Ok(Some(ScannerResultBatchUpload {
-            protocol_version: RESULT_PROTOCOL_VERSION,
+            protocol_version: Self::batch_protocol_version(slice),
             scanner_id,
             task_id: self
                 .task_id
@@ -131,7 +143,7 @@ impl CacheManager {
                 .ok_or_else(|| ScannerError::Upload("missing upload identity".into()))?,
             batch_index: index,
             is_final: index as usize + 1 == ranges.len(),
-            observations: &self.observations[range.clone()],
+            observations: slice,
         }))
     }
 
@@ -177,14 +189,17 @@ impl CacheManager {
             .into_iter()
             .enumerate()
             .skip(self.next_batch_index as usize)
-            .map(|(index, range)| ScannerResultBatchUpload {
-                protocol_version: RESULT_PROTOCOL_VERSION,
-                scanner_id,
-                task_id,
-                upload_id,
-                batch_index: u32::try_from(index).expect("observation batch index fits in u32"),
-                is_final: index + 1 == batch_count,
-                observations: self.observations[range].to_vec(),
+            .map(|(index, range)| {
+                let slice = &self.observations[range];
+                ScannerResultBatchUpload {
+                    protocol_version: Self::batch_protocol_version(slice),
+                    scanner_id,
+                    task_id,
+                    upload_id,
+                    batch_index: u32::try_from(index).expect("observation batch index fits in u32"),
+                    is_final: index + 1 == batch_count,
+                    observations: slice.to_vec(),
+                }
             })
             .collect();
         Ok(batches)

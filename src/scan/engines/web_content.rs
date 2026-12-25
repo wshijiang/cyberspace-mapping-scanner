@@ -176,8 +176,28 @@ fn same_origin_url(base: &reqwest::Url, reference: &str) -> Option<reqwest::Url>
     Some(url)
 }
 
-fn endpoint_base_url(service: &ServiceObservation) -> Option<reqwest::Url> {
+fn endpoint_base_url(service: &ServiceObservation, domain: Option<&str>) -> Option<reqwest::Url> {
     let scheme = service.service.as_deref()?;
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => 0,
+    };
+    if let Some(host) = domain
+        .map(str::trim)
+        .filter(|host| !host.is_empty() && host.parse::<IpAddr>().is_err())
+    {
+        let raw = if service.port == default_port {
+            format!("{scheme}://{host}/")
+        } else {
+            format!("{scheme}://{host}:{}/", service.port)
+        };
+        if let Ok(url) = reqwest::Url::parse(&raw)
+            && url.domain().is_some()
+        {
+            return Some(url);
+        }
+    }
     let ip: IpAddr = service.ip.parse().ok()?;
     let authority = if ip.is_ipv6() {
         format!("[{ip}]")
@@ -899,6 +919,25 @@ pub(crate) async fn enrich_block(
     cancel_requested: &AtomicBool,
     byte_budget: usize,
 ) -> usize {
+    enrich_block_with_domains(
+        config,
+        services,
+        &[],
+        stage_deadline,
+        cancel_requested,
+        byte_budget,
+    )
+    .await
+}
+
+pub(crate) async fn enrich_block_with_domains(
+    config: &ServiceDetectionConfig,
+    services: &mut [ServiceObservation],
+    domains: &[Option<String>],
+    stage_deadline: Instant,
+    cancel_requested: &AtomicBool,
+    byte_budget: usize,
+) -> usize {
     let web = &config.web_content;
     if !web.enabled || cancel_requested.load(Ordering::Relaxed) {
         return 0;
@@ -917,7 +956,12 @@ pub(crate) async fn enrich_block(
         .collect();
     let config = Arc::new(config.clone());
     let spawn = |set: &mut tokio::task::JoinSet<_>, index, service: &ServiceObservation| {
-        let base = endpoint_base_url(service);
+        let domain = domains
+            .get(index)
+            .and_then(Option::as_deref)
+            .or(config.probe_options.server_name.as_deref());
+        let base = endpoint_base_url(service, domain);
+        let summary_domain = domain.map(str::to_owned);
         let ip = service.ip.parse::<IpAddr>().ok();
         let (body, status) = probe_body_and_status(service);
         let body = body.unwrap_or_default().to_owned();
@@ -934,8 +978,7 @@ pub(crate) async fn enrich_block(
             };
             let summary = async {
                 if config.xmrig_summary {
-                    let base =
-                        summary_base(base.clone(), config.probe_options.server_name.as_deref());
+                    let base = summary_base(base.clone(), summary_domain.as_deref());
                     let outcome = fetch_xmrig_summary(
                         &client,
                         &sem,
@@ -2047,5 +2090,79 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn enrich_block_with_domains_sends_vhost_host_header_over_pinned_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let expected_host = format!("host: vhost.example:{port}");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let expected_host = expected_host.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let host_ok = req.contains(&expected_host);
+                    let (status, ct, body): (u16, &str, &[u8]) = if !host_ok {
+                        (403, "text/plain", b"wrong host")
+                    } else if req.starts_with("get /favicon.ico ") {
+                        (200, "image/png", b"\x89PNG\r\n\x1a\nicon")
+                    } else if req.starts_with("get /app.js ") {
+                        (200, "application/javascript", b"console.log('vhost');")
+                    } else {
+                        (
+                            200,
+                            "text/html",
+                            b"<html><head><title>VHost Title</title><script src=\"/app.js\"></script></head></html>",
+                        )
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+
+        let mut service = service_with_body("", 302);
+        service.ip = addr.ip().to_string();
+        service.port = port;
+        let config = config_for();
+        let mut services = [service];
+        enrich_block_with_domains(
+            &config,
+            &mut services,
+            &[Some("vhost.example".to_owned())],
+            Instant::now() + Duration::from_secs(3),
+            &AtomicBool::new(false),
+            128 * 1024,
+        )
+        .await;
+        server.abort();
+
+        let data = services[0].data.as_ref().unwrap();
+        let web = data["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["module"] == "web_assets")
+            .unwrap();
+        assert_eq!(web["result"]["landing"]["status_code"], 200);
+        assert!(
+            web["result"]["landing"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("VHost Title")
+        );
+        assert_eq!(web["result"]["favicon"]["content_type"], "image/png");
+        assert_eq!(web["result"]["js"][0]["path"], "/app.js");
+        assert_eq!(web["result"]["js"][0]["status"], "success");
     }
 }

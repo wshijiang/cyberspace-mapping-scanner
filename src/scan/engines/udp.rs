@@ -871,6 +871,7 @@ mod tests {
                     ip: "127.0.0.1".into(),
                     port,
                     probe,
+                    domain: None,
                 },
                 &config,
                 deadline,

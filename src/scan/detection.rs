@@ -337,7 +337,7 @@ impl ProbeKind {
         }
     }
 
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|probe| probe.name() == name)
     }
 
@@ -351,16 +351,41 @@ pub(crate) struct ProbeAttempt {
     pub(crate) ip: String,
     pub(crate) port: u16,
     pub(crate) probe: ProbeKind,
+    pub(crate) domain: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProbeEvidence {
     pub(crate) ip: String,
     pub(crate) port: u16,
+    pub(crate) domain: Option<String>,
     pub(crate) module: String,
     pub(crate) status: String,
     pub(crate) banner: Option<String>,
     pub(crate) detail: Value,
+}
+
+fn probe_domain(probe: ProbeKind, config: &ServiceDetectionConfig) -> Option<String> {
+    if matches!(
+        probe,
+        ProbeKind::Http
+            | ProbeKind::Https
+            | ProbeKind::Tls
+            | ProbeKind::Ftps
+            | ProbeKind::Smtps
+            | ProbeKind::Pop3s
+            | ProbeKind::Imaps
+            | ProbeKind::Dot
+            | ProbeKind::Doh
+            | ProbeKind::Mqtts
+            | ProbeKind::Ldaps
+            | ProbeKind::Amqps
+            | ProbeKind::ElasticsearchTransport
+    ) {
+        config.probe_options.server_name.clone()
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +463,7 @@ pub(crate) fn initial_attempts(
             ip: ip.clone(),
             port,
             probe,
+            domain: probe_domain(probe, config),
         }));
     }
     attempts
@@ -513,6 +539,7 @@ pub(crate) fn fallback_attempts(
                 ip: ip.clone(),
                 port,
                 probe: ProbeKind::Doh,
+                domain: probe_domain(ProbeKind::Doh, config),
             });
         if confident.contains(&(ip.clone(), port)) && !refine_https {
             continue;
@@ -522,6 +549,7 @@ pub(crate) fn fallback_attempts(
                 ip: ip.clone(),
                 port,
                 probe: ProbeKind::Doh,
+                domain: probe_domain(ProbeKind::Doh, config),
             });
             continue;
         }
@@ -557,6 +585,7 @@ pub(crate) fn fallback_attempts(
                 ip: ip.clone(),
                 port,
                 probe,
+                domain: probe_domain(probe, config),
             })
             .filter(|attempt| !completed.contains(attempt));
 
@@ -992,6 +1021,7 @@ mod tests {
         ProbeEvidence {
             ip: "192.0.2.1".into(),
             port,
+            domain: None,
             module: module.into(),
             status: status.into(),
             banner: banner.map(str::to_owned),
@@ -1161,6 +1191,7 @@ mod tests {
                 .map(|a| ProbeEvidence {
                     ip: a.ip.clone(),
                     port: a.port,
+                    domain: a.domain.clone(),
                     module: a.probe.name().into(),
                     status: "protocol-error".into(),
                     banner: None,

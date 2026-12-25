@@ -1,4 +1,4 @@
-use super::engines::{dns, masscan, nuclei, zgrab2};
+use super::engines::{dns, domain_probe, masscan, nuclei, zgrab2};
 use super::observation::ScanObservation;
 use super::plan::{ScanPlan, ScanStageKind};
 use crate::error::ScannerError;
@@ -72,6 +72,7 @@ pub(crate) async fn run_scan(
             ScanStageKind::ServiceDetection => {
                 !config.service_detection.enabled && plan.profile != "legacy" && stage.required
             }
+            ScanStageKind::DomainProbe => !config.service_detection.enabled,
             ScanStageKind::DnsLookup => !config.dns.enabled,
             ScanStageKind::VulnerabilityDetection => !config.nuclei.enabled,
             ScanStageKind::PortDiscovery => false,
@@ -128,6 +129,7 @@ pub(crate) async fn run_scan(
     let mut services = Vec::new();
     let mut dns_observations = Vec::new();
     let mut vulnerabilities = Vec::new();
+    let mut domain_endpoints = Vec::new();
     let mut resolved_ips = Vec::new();
     let resumed_stage = config.journal.as_ref().map_or(0, |j| j.state.stage);
     if let Some(j) = &config.journal {
@@ -137,6 +139,7 @@ pub(crate) async fn run_scan(
                 ScanObservation::Service(s) => services.push(s.clone()),
                 ScanObservation::Dns(d) => dns_observations.push(d.clone()),
                 ScanObservation::Vulnerability(v) => vulnerabilities.push(v.clone()),
+                ScanObservation::DomainEndpoint(de) => domain_endpoints.push(de.clone()),
             }
         }
         resolved_ips = dns_observations
@@ -266,6 +269,44 @@ pub(crate) async fn run_scan(
                     None => return Ok(ScanOutcome::Cancelled),
                 }
             }
+            ScanStageKind::DomainProbe if !config.service_detection.enabled => {
+                return Err(ScannerError::CapabilityDisabled {
+                    stage: "domain_probe",
+                });
+            }
+            ScanStageKind::DomainProbe => {
+                match domain_probe::run(
+                    config.service_detection,
+                    &plan.domain_probe_targets,
+                    &target.address_family,
+                    cancel_requested,
+                )
+                .await
+                .map_err(|source| {
+                    ScannerError::engine_stage(
+                        "zgrab2",
+                        "domain_probe",
+                        "domain_probe_failed",
+                        source,
+                    )
+                })? {
+                    domain_probe::DomainProbeOutcome::Completed(results) => {
+                        domain_endpoints.extend(results);
+                    }
+                    domain_probe::DomainProbeOutcome::Partial(results, reason) => {
+                        tracing::warn!(
+                            event = "DomainProbeIncomplete",
+                            error_code = %reason,
+                            outcome = "partial_domain_endpoints_preserved",
+                            "domain probe stopped before completion"
+                        );
+                        domain_endpoints.extend(results);
+                    }
+                    domain_probe::DomainProbeOutcome::Cancelled => {
+                        return Ok(ScanOutcome::Cancelled);
+                    }
+                }
+            }
             ScanStageKind::VulnerabilityDetection if !config.nuclei.enabled => {
                 return Err(ScannerError::CapabilityDisabled {
                     stage: "vulnerability_detection",
@@ -306,6 +347,11 @@ pub(crate) async fn run_scan(
                     .iter()
                     .cloned()
                     .map(ScanObservation::Vulnerability)
+                    .collect(),
+                ScanStageKind::DomainProbe => domain_endpoints
+                    .iter()
+                    .cloned()
+                    .map(ScanObservation::DomainEndpoint)
                     .collect(),
             };
             j.save(stage_index + 1, 0, 0, Some(&part))?;
@@ -352,7 +398,11 @@ pub(crate) async fn run_scan(
         }
     }
     let mut observations = Vec::with_capacity(
-        ports.len() + services.len() + dns_observations.len() + vulnerabilities.len(),
+        ports.len()
+            + services.len()
+            + dns_observations.len()
+            + vulnerabilities.len()
+            + domain_endpoints.len(),
     );
     if plan.profile != "dns_ports" {
         observations.extend(dns_observations.iter().cloned().map(ScanObservation::Dns));
@@ -368,6 +418,11 @@ pub(crate) async fn run_scan(
         vulnerabilities
             .into_iter()
             .map(ScanObservation::Vulnerability),
+    );
+    observations.extend(
+        domain_endpoints
+            .into_iter()
+            .map(ScanObservation::DomainEndpoint),
     );
     let mut identities = std::collections::HashSet::new();
     observations.retain(|o| identities.insert(o.identity()));
@@ -1047,6 +1102,7 @@ done
             required_services: Vec::new(),
             web_content: None,
             dns_client_subnets: Vec::new(),
+            domain_probe_targets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "port_only".into(),
             stages: vec![ScanStageSpec {
@@ -1106,6 +1162,7 @@ done
             required_services: Vec::new(),
             web_content: None,
             dns_client_subnets: Vec::new(),
+            domain_probe_targets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "vulnerability_scan".into(),
             stages: vec![
@@ -1180,6 +1237,7 @@ done
             required_services: Vec::new(),
             web_content: None,
             dns_client_subnets: Vec::new(),
+            domain_probe_targets: Vec::new(),
             version: SCAN_PLAN_VERSION,
             profile: "dns_ports".into(),
             stages: vec![

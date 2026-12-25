@@ -266,6 +266,46 @@ impl AssignedTask {
     /// Remove entire unsafe CIDRs in place, without enumerating their hosts.
     /// DNS tasks keep their domain grammar and never enter this IP filter.
     pub(crate) fn filter_unsafe_targets(&mut self) -> usize {
+        if self
+            .scan_plan
+            .as_ref()
+            .is_some_and(|plan| plan.profile == "domain_probe")
+        {
+            let mut removed = 0usize;
+            if let Some(plan) = self.scan_plan.as_mut() {
+                let mut kept = Vec::with_capacity(plan.domain_probe_targets.len());
+                for mut target in std::mem::take(&mut plan.domain_probe_targets) {
+                    let before_fallbacks = target.fallback_ips.len();
+                    target
+                        .fallback_ips
+                        .retain(|ip| unsafe_target_reason(ip).is_none());
+                    removed += before_fallbacks - target.fallback_ips.len();
+                    if let Some(reason) = unsafe_target_reason(&target.ip) {
+                        tracing::warn!(
+                            event = "UnsafeDomainProbeTargetSkipped",
+                            task_id = %self.task_id,
+                            domain = %target.domain,
+                            ip = %target.ip,
+                            reason,
+                            "skipping unsafe domain_probe IP target"
+                        );
+                        removed += 1;
+                        if let Some(next_ip) = target.fallback_ips.first().cloned() {
+                            target.fallback_ips.remove(0);
+                            target.ip = next_ip;
+                            kept.push(target);
+                        }
+                    } else {
+                        kept.push(target);
+                    }
+                }
+                plan.domain_probe_targets = kept;
+            }
+            let before = self.task_target.len();
+            self.task_target
+                .retain(|target| unsafe_target_reason(target).is_none());
+            return removed + (before - self.task_target.len());
+        }
         if self.scan_plan.as_ref().is_some_and(|plan| {
             matches!(
                 plan.profile.as_str(),
@@ -290,6 +330,34 @@ impl AssignedTask {
     }
 
     pub(crate) fn validate_targets(&self) -> Result<(), String> {
+        if let Some(plan) = self
+            .scan_plan
+            .as_ref()
+            .filter(|plan| plan.profile == "domain_probe")
+        {
+            if plan.domain_probe_targets.is_empty() {
+                return Err("domain_probe task has no safe targets after filtering".into());
+            }
+            for target in &plan.domain_probe_targets {
+                if !is_valid_dns_domain(&target.domain) {
+                    return Err(format!("invalid domain_probe domain '{}'", target.domain));
+                }
+                if let Some(reason) = unsafe_target_reason(&target.ip) {
+                    return Err(format!(
+                        "domain_probe target IP {} is unsafe: {reason}",
+                        target.ip
+                    ));
+                }
+                for fallback in &target.fallback_ips {
+                    if let Some(reason) = unsafe_target_reason(fallback) {
+                        return Err(format!(
+                            "domain_probe fallback IP {fallback} is unsafe: {reason}"
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
         if self.scan_plan.as_ref().is_some_and(|plan| {
             matches!(
                 plan.profile.as_str(),
@@ -328,7 +396,7 @@ impl AssignedTask {
     }
 }
 
-fn is_valid_dns_domain(value: &str) -> bool {
+pub(crate) fn is_valid_dns_domain(value: &str) -> bool {
     let value = value.trim();
     let value = value.strip_suffix('.').unwrap_or(value);
     let labels = value.split('.').collect::<Vec<_>>();

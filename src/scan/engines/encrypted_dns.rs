@@ -343,6 +343,7 @@ mod tests {
                 ip: "127.0.0.1".into(),
                 port,
                 probe: kind,
+                domain: None,
             },
             &config,
             tokio::time::Instant::now() + Duration::from_secs(3),

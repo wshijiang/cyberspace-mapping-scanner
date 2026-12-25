@@ -13,8 +13,19 @@ pub(crate) async fn probe(
     config: &ServiceDetectionConfig,
     stage_deadline: Instant,
 ) -> ProbeEvidence {
-    let deadline =
-        stage_deadline.min(Instant::now() + Duration::from_secs(config.target_timeout_seconds));
+    let owned_config;
+    let effective_config = if let Some(domain) = attempt.domain.as_deref() {
+        owned_config = {
+            let mut cloned = config.clone();
+            cloned.probe_options.server_name = Some(domain.to_owned());
+            cloned
+        };
+        &owned_config
+    } else {
+        config
+    };
+    let deadline = stage_deadline
+        .min(Instant::now() + Duration::from_secs(effective_config.target_timeout_seconds));
     let response = timeout_at(deadline, async {
         if matches!(
             attempt.probe,
@@ -24,11 +35,11 @@ pub(crate) async fn probe(
                 | ProbeKind::Ldaps
                 | ProbeKind::Amqps
         ) {
-            super::encrypted_dns::probe(attempt, config)
+            super::encrypted_dns::probe(attempt, effective_config)
                 .await
                 .map(|result| (None, result))
         } else {
-            handshake(attempt, config, deadline).await
+            handshake(attempt, effective_config, deadline).await
         }
     })
     .await;
@@ -61,6 +72,7 @@ pub(crate) async fn probe(
     ProbeEvidence {
         ip: attempt.ip.clone(),
         port: attempt.port,
+        domain: attempt.domain.clone(),
         module: attempt.probe.name().into(),
         status: status.into(),
         banner,
@@ -202,6 +214,7 @@ mod tests {
                 ip: "127.0.0.1".into(),
                 port: address.port(),
                 probe: kind,
+                domain: None,
             },
             &ServiceDetectionConfig::default(),
             Instant::now() + Duration::from_secs(2),
@@ -261,6 +274,7 @@ mod tests {
                 ip: "127.0.0.1".into(),
                 port,
                 probe: ProbeKind::Vnc,
+                domain: None,
             },
             &config,
             Instant::now() + Duration::from_secs(2),

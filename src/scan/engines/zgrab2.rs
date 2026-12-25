@@ -1155,12 +1155,61 @@ async fn write_paced_modbus_input<W: AsyncWrite + Unpin>(
     writer.shutdown().await
 }
 
+pub(in crate::scan) enum DomainAttemptOutcome {
+    Completed(Vec<ProbeEvidence>),
+    TimedOut(Vec<ProbeEvidence>, &'static str),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::scan) async fn run_domain_attempts(
+    config: &ServiceDetectionConfig,
+    attempts: &[ProbeAttempt],
+    address_family: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    pacing: &mut HashMap<String, Instant>,
+    stage_started: Instant,
+    chunk_index: usize,
+    chunk_count: usize,
+    total_endpoints: usize,
+) -> Result<DomainAttemptOutcome, ScannerError> {
+    let progress_ctx = ProgressContext {
+        chunk_index,
+        chunk_count,
+        round: 0,
+        completed_endpoints: 0,
+        total_endpoints,
+        identified_services: 0,
+        stage_started,
+        deadline,
+    };
+    match run_attempts(
+        config,
+        attempts,
+        address_family,
+        cancel,
+        deadline,
+        pacing,
+        progress_ctx,
+    )
+    .await?
+    {
+        ProcessOutcome::Completed(items) => Ok(DomainAttemptOutcome::Completed(items)),
+        ProcessOutcome::TimedOut(items, reason) => {
+            Ok(DomainAttemptOutcome::TimedOut(items, reason))
+        }
+        ProcessOutcome::Cancelled => Ok(DomainAttemptOutcome::Cancelled),
+    }
+}
+
 fn build_zgrab_input(attempts: &[ProbeAttempt]) -> String {
     let mut input = String::new();
     for attempt in attempts {
         input.push_str(&format!(
-            "{},,{},{}\n",
+            "{},{},{},{}\n",
             attempt.ip,
+            attempt.domain.as_deref().unwrap_or(""),
             attempt.probe.name(),
             attempt.port
         ));
@@ -1178,6 +1227,12 @@ fn parse_zgrab_line(
         .get("ip")
         .and_then(Value::as_str)
         .ok_or_else(|| ScannerError::Scan("zgrab2 output is missing ip".into()))?;
+    let domain = root
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let data = root
         .get("data")
         .and_then(Value::as_object)
@@ -1224,6 +1279,7 @@ fn parse_zgrab_line(
         results.push(ProbeEvidence {
             ip: ip.to_owned(),
             port,
+            domain: domain.clone(),
             module: module.to_owned(),
             status: status.to_owned(),
             banner,
@@ -1803,11 +1859,13 @@ while true; do printf '{}\n'; sleep 0.05; done
                 ip: "192.0.2.1".into(),
                 port: 2222,
                 probe: ProbeKind::Ssh,
+                domain: None,
             },
             ProbeAttempt {
                 ip: "2001:db8::1".into(),
                 port: 10443,
                 probe: ProbeKind::Https,
+                domain: None,
             },
         ]);
         assert_eq!(input, "192.0.2.1,,ssh,2222\n2001:db8::1,,https,10443\n");
@@ -1953,6 +2011,7 @@ while true; do printf '{}\n'; sleep 0.05; done
                 ip: "127.0.0.1".into(),
                 port: probe.default_port(),
                 probe,
+                domain: None,
             })
             .collect();
         let config = TempZgrabConfig::create(&ServiceDetectionConfig::default(), &attempts)
@@ -2366,6 +2425,7 @@ while true; do printf '{}\n'; sleep 0.05; done
             ip: "192.0.2.1".into(),
             port: 1502,
             probe: ProbeKind::Modbus,
+            domain: None,
         };
         let temp = TempZgrabConfig::create(&config, &[attempt]).await.unwrap();
         let context = temp.modbus.unwrap();
@@ -2604,11 +2664,13 @@ else:
                 ip: "192.0.2.1".into(),
                 port: 22,
                 probe: ProbeKind::Ssh,
+                domain: None,
             },
             ProbeAttempt {
                 ip: "192.0.2.1".into(),
                 port: 502,
                 probe: ProbeKind::Modbus,
+                domain: None,
             },
         ];
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -2843,6 +2905,7 @@ done
             ip: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             probe: ProbeKind::Vnc,
+            domain: None,
         };
         let config = ServiceDetectionConfig {
             server_rate_limit: 1000,
@@ -2883,6 +2946,7 @@ done
             ip: "127.0.0.1".into(),
             port,
             probe: ProbeKind::Vnc,
+            domain: None,
         };
         let config = ServiceDetectionConfig {
             senders: 2,
@@ -3014,11 +3078,13 @@ done
                 ip: "127.0.0.1".into(),
                 port: vnc_port,
                 probe: ProbeKind::Banner,
+                domain: None,
             },
             ProbeAttempt {
                 ip: "127.0.0.1".into(),
                 port: vnc_port,
                 probe: ProbeKind::Vnc,
+                domain: None,
             },
         ];
         let started = Instant::now();
@@ -3066,11 +3132,13 @@ done
             ip: "127.0.0.1".into(),
             port: first_port,
             probe: ProbeKind::Vnc,
+            domain: None,
         }];
         let fallback = [ProbeAttempt {
             ip: "127.0.0.1".into(),
             port: second_port,
             probe: ProbeKind::Vnc,
+            domain: None,
         }];
         let cancel = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3142,11 +3210,13 @@ done
                 ip: "127.0.0.1".into(),
                 port: 80,
                 probe: ProbeKind::Banner,
+                domain: None,
             },
             ProbeAttempt {
                 ip: "127.0.0.2".into(),
                 port: vnc_port,
                 probe: ProbeKind::Vnc,
+                domain: None,
             },
         ];
         let started = Instant::now();

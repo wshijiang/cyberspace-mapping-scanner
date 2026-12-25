@@ -187,6 +187,18 @@ pub(crate) async fn enrich_block(
     pacing: &mut HashMap<String, Instant>,
     byte_budget: usize,
 ) -> usize {
+    enrich_block_with_domains(config, block, &[], deadline, cancel, pacing, byte_budget).await
+}
+
+pub(crate) async fn enrich_block_with_domains(
+    config: &ServiceDetectionConfig,
+    block: &mut [ServiceObservation],
+    domains: &[Option<String>],
+    deadline: Instant,
+    cancel: &AtomicBool,
+    pacing: &mut HashMap<String, Instant>,
+    byte_budget: usize,
+) -> usize {
     if !config.jarm.enabled
         || config.jarm.validate().is_err()
         || config.probe_options.validate().is_err()
@@ -202,8 +214,14 @@ pub(crate) async fn enrich_block(
         let Ok(ip) = service.ip.parse::<IpAddr>() else {
             continue;
         };
-        if eligible(service) && seen.insert((ip, service.port)) {
-            pending.push_back((index, SocketAddr::new(ip, service.port)));
+        let sni = domains
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .or_else(|| config.probe_options.server_name.clone())
+            .unwrap_or_else(|| ip.to_string());
+        if eligible(service) && seen.insert((ip, service.port, sni.clone())) {
+            pending.push_back((index, SocketAddr::new(ip, service.port), sni));
         }
     }
     let mut schedules = HashMap::new();
@@ -224,7 +242,7 @@ pub(crate) async fn enrich_block(
                 pending.clear();
                 break;
             }
-            let (index, address) = pending.pop_front().unwrap();
+            let (index, address, sni) = pending.pop_front().unwrap();
             let ip = address.ip().to_string();
             let schedule = schedules
                 .entry(ip.clone())
@@ -234,11 +252,6 @@ pub(crate) async fn enrich_block(
                     ))
                 })
                 .clone();
-            let sni = config
-                .probe_options
-                .server_name
-                .clone()
-                .unwrap_or_else(|| ip.clone());
             let options = config.jarm.clone();
             let rate = config.server_rate_limit;
             reserved += MAX_EVIDENCE_BYTES;

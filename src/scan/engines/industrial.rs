@@ -406,6 +406,7 @@ mod tests {
                 ip: "127.0.0.1".into(),
                 port: 4840,
                 probe: ProbeKind::Opcua,
+                domain: None,
             };
             assert_eq!(opcua(&mut client, &a).await.is_ok(), !bad);
             peer.await.unwrap();

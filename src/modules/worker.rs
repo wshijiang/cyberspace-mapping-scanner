@@ -334,5 +334,10 @@ async fn execute(
                 nuclei::EngineOutcome::Cancelled => cancelled,
             }
         }
+        ScanStageKind::DomainProbe => {
+            return Err(ScannerError::Scan(
+                "domain_probe executes in-process and is not delegated to module worker".into(),
+            ));
+        }
     })
 }
