@@ -380,10 +380,7 @@ async fn send_pinned(
             // must be rejected outright; domain names are safe because the
             // resolver maps them to the scanned IP. An explicit different
             // port is another service and must never be fetched.
-            let host_ok = next.host_str() == Some(pinned_host.as_str())
-                || next
-                    .host_str()
-                    .is_some_and(|host| host.parse::<IpAddr>().is_err());
+            let host_ok = next.host_str() == Some(pinned_host.as_str()) || next.domain().is_some();
             let port_ok = next.port().is_none_or(|port| port == endpoint_port);
             if !host_ok || !port_ok {
                 return Ok((response, chain));
@@ -1469,6 +1466,54 @@ mod tests {
     #[tokio::test]
     async fn redirect_to_explicit_other_port_is_not_followed() {
         assert_redirect_stays_on_socket("127.0.0.1:0", "127.0.0.1").await;
+    }
+
+    #[tokio::test]
+    async fn redirect_to_ipv6_literal_is_not_followed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for location_template in [
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::1]:{PORT}/secret",
+            "http://[::ffff:127.0.0.1]:{PORT}/secret",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let location = location_template.replace("{PORT}", &addr.port().to_string());
+            let loc_header = location.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let loc = loc_header.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = socket.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let config = config_for();
+            let client = build_client(&config, &config.web_content, addr).unwrap();
+            let start =
+                reqwest::Url::parse(&format!("http://{}:{}/", addr.ip(), addr.port())).unwrap();
+            let (response, chain) = send_pinned(&client, &start, addr.port(), 3, "*/*")
+                .await
+                .unwrap_or_else(|()| {
+                    panic!("send_pinned should stop at 302 without following {location}")
+                });
+            server.abort();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::FOUND,
+                "redirect to {location} must not be followed"
+            );
+            assert!(
+                chain.is_empty(),
+                "redirect chain must stay empty for IPv6 literal {location}: {chain:?}"
+            );
+        }
     }
 
     fn png_bytes() -> Vec<u8> {

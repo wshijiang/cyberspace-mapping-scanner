@@ -158,10 +158,56 @@ impl ScanObservation {
                 item.matcher_name.as_deref().unwrap_or(""),
                 item.matched_at
             ),
-            Self::DomainEndpoint(item) => format!(
-                "domain_endpoint|{}|{}|{}|{}|{}",
-                item.domain, item.scheme, item.port, item.ip, item.source
-            ),
+            Self::DomainEndpoint(item) => {
+                let sni = item
+                    .sni
+                    .as_deref()
+                    .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .unwrap_or_default();
+                format!(
+                    "domain_endpoint|{}|{}|{}|{}|{}|{}",
+                    item.domain, sni, item.scheme, item.port, item.ip, item.source
+                )
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_endpoint_identity_distinguishes_sni_overrides_and_normalizes_sni() {
+        let base = DomainEndpointObservation {
+            domain: "app.example.com".into(),
+            sni: Some("a.example.com".into()),
+            scheme: "https".into(),
+            ip: "203.0.113.10".into(),
+            port: 443,
+            protocol: "tcp".into(),
+            service: Some("https".into()),
+            http_status_code: Some(200),
+            banner: None,
+            source: "domain_probe".into(),
+            data: None,
+            observed_at: 1,
+        };
+        let same_sni_different_case = DomainEndpointObservation {
+            sni: Some("A.Example.COM.".into()),
+            ..base.clone()
+        };
+        let other_sni = DomainEndpointObservation {
+            sni: Some("b.example.com".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            ScanObservation::DomainEndpoint(base.clone()).identity(),
+            ScanObservation::DomainEndpoint(same_sni_different_case).identity()
+        );
+        assert_ne!(
+            ScanObservation::DomainEndpoint(base).identity(),
+            ScanObservation::DomainEndpoint(other_sni).identity()
+        );
     }
 }

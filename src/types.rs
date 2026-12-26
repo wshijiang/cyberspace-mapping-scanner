@@ -248,7 +248,7 @@ const UNSAFE_NETWORKS: [(IpNet, &str); 8] = [
     ),
 ];
 
-fn unsafe_target_reason(target: &str) -> Option<&'static str> {
+pub(crate) fn unsafe_target_reason(target: &str) -> Option<&'static str> {
     let target = target.trim();
     let Ok(network) = target
         .parse::<IpNet>()
@@ -339,8 +339,15 @@ impl AssignedTask {
                 return Err("domain_probe task has no safe targets after filtering".into());
             }
             for target in &plan.domain_probe_targets {
-                if !is_valid_dns_domain(&target.domain) {
+                if !is_valid_domain_probe_name(&target.domain) {
                     return Err(format!("invalid domain_probe domain '{}'", target.domain));
+                }
+                if target
+                    .sni
+                    .as_deref()
+                    .is_some_and(|sni| !is_valid_domain_probe_name(sni))
+                {
+                    return Err("invalid domain_probe sni".into());
                 }
                 if let Some(reason) = unsafe_target_reason(&target.ip) {
                     return Err(format!(
@@ -394,6 +401,10 @@ impl AssignedTask {
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_valid_domain_probe_name(value: &str) -> bool {
+    !value.chars().any(|c| c.is_whitespace() || c.is_control()) && is_valid_dns_domain(value)
 }
 
 pub(crate) fn is_valid_dns_domain(value: &str) -> bool {
@@ -1220,6 +1231,44 @@ mod tests {
         task.task_target = vec!["0.0.0.1/32".into()];
         assert_eq!(task.filter_unsafe_targets(), 1);
         assert!(task.task_target.is_empty() && task.validate_targets().is_err());
+    }
+
+    #[test]
+    fn domain_probe_filter_strips_unsafe_primary_and_fallback_ips() {
+        let mut task: AssignedTask = serde_json::from_value(serde_json::json!({
+            "task_id": Uuid::now_v7(),
+            "task_target": ["127.0.0.1", "203.0.113.10"],
+            "task_port": "443",
+            "scan_plan": {
+                "version": 5,
+                "profile": "domain_probe",
+                "stages": [{"type": "domain_probe", "required": true}],
+                "domain_probe_targets": [
+                    {
+                        "domain": "promoted.example.com",
+                        "ip": "127.0.0.1",
+                        "fallback_ips": ["169.254.169.254", "203.0.113.10", "::1"],
+                        "ports": [443]
+                    },
+                    {
+                        "domain": "dropped.example.com",
+                        "ip": "::1",
+                        "fallback_ips": ["::ffff:127.0.0.1"],
+                        "ports": [443]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let removed = task.filter_unsafe_targets();
+        assert_eq!(removed, 6);
+        assert!(task.validate_targets().is_ok());
+        let targets = &task.scan_plan.as_ref().unwrap().domain_probe_targets;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].domain, "promoted.example.com");
+        assert_eq!(targets[0].ip, "203.0.113.10");
+        assert!(targets[0].fallback_ips.is_empty());
     }
 
     #[test]

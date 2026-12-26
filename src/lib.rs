@@ -2101,10 +2101,25 @@ async fn scan_loop(
         let mut scan_task = assigned_task.clone();
         let skipped = scan_task.filter_unsafe_targets();
         if skipped > 0 {
-            tracing::warn!(event="UnsafeScanTargetsFiltered", task_id=%assigned_task.task_id,
-                skipped_targets=skipped, remaining_targets=scan_task.task_target.len(),
-                outcome=if scan_task.task_target.is_empty() {"task_skipped"} else {"safe_targets_retained"},
-                "unsafe targets removed before starting scan engines");
+            let remaining_targets = scan_task
+                .scan_plan
+                .as_ref()
+                .filter(|plan| plan.profile == "domain_probe")
+                .map_or(scan_task.task_target.len(), |plan| {
+                    plan.domain_probe_targets.len()
+                });
+            tracing::warn!(
+                event = "UnsafeScanTargetsFiltered",
+                task_id = %assigned_task.task_id,
+                skipped_targets = skipped,
+                remaining_targets,
+                outcome = if remaining_targets == 0 {
+                    "task_skipped"
+                } else {
+                    "safe_targets_retained"
+                },
+                "unsafe targets removed before starting scan engines"
+            );
         }
         if let Err(message) = scan_task.validate_targets() {
             tracing::error!(
@@ -2197,7 +2212,7 @@ async fn scan_loop(
             rate: runtime.rate,
             address_family: assigned_task.address_family.clone(),
         };
-        let scan_plan = assigned_task
+        let scan_plan = scan_task
             .scan_plan
             .clone()
             .unwrap_or_else(|| ScanPlan::legacy(&runtime.service_detection));

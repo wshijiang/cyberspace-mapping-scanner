@@ -262,18 +262,25 @@ async fn rpcbind<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn read_line_bounded<S: AsyncRead + Unpin>(
     stream: &mut S,
-    limit: usize,
+    max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(limit.min(512));
-    let mut byte = [0u8; 1];
-    while buf.len() < limit {
-        let n = stream.read(&mut byte).await?;
+    let mut buf = Vec::with_capacity(max_bytes.min(512));
+    let mut chunk = [0u8; 256];
+    while buf.len() < max_bytes {
+        let want = (max_bytes - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want]).await?;
         if n == 0 {
             break;
         }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n") {
-            return Ok(buf);
+        let prev_len = buf.len();
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
+            buf.truncate(prev_len + rel + 1);
+            return if buf.ends_with(b"\r\n") {
+                Ok(buf)
+            } else {
+                Err(invalid())
+            };
         }
     }
     Err(invalid())
@@ -332,19 +339,18 @@ async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
     // RFC 1928 method selection: version 5, 1 method (0x00 no auth). Never sends CONNECT.
     stream.write_all(&[0x05, 0x01, 0x00]).await?;
     let mut reply = [0u8; 3];
-    let first = stream.read(&mut reply[..2]).await?;
+    let first = stream.read(&mut reply).await?;
     let total = if first == 1 {
-        1 + stream.read(&mut reply[1..2]).await?
+        1 + stream.read(&mut reply[1..]).await?
     } else {
         first
     };
     if total != 2 || reply[0] != 0x05 {
         return Err(invalid());
     }
+    // RFC 1928 §3: only accept methods we offered (0x00) or 0xff (no acceptable methods).
     let auth_method = match reply[1] {
         0x00 => "no_auth",
-        0x01 => "gssapi",
-        0x02 => "username_password",
         0xff => "no_acceptable_methods",
         _ => return Err(invalid()),
     };
@@ -380,8 +386,11 @@ async fn rtsp<S: AsyncRead + AsyncWrite + Unpin>(
             break;
         }
     }
-    let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
-    let header_block = text.split("\r\n\r\n").next().ok_or_else(invalid)?;
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(invalid)?;
+    let header_block = std::str::from_utf8(&raw[..header_end]).map_err(|_| invalid())?;
     let mut lines = header_block.split("\r\n");
     let status_line = lines.next().ok_or_else(invalid)?;
     let (rtsp_version, rest) = if let Some(rest) = status_line.strip_prefix("RTSP/1.0 ") {
@@ -567,11 +576,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socks5_confirms_method_selection_and_rejects_other_bytes() {
+    async fn socks5_confirms_method_selection_and_rejects_echo_and_dcerpc() {
         for (reply, expected) in [
             ([0x05u8, 0x00].as_slice(), Some("no_auth")),
-            ([0x05u8, 0x02].as_slice(), Some("username_password")),
             ([0x05u8, 0xff].as_slice(), Some("no_acceptable_methods")),
+            // Unoffered methods must be rejected per RFC 1928 §3.
+            ([0x05u8, 0x01].as_slice(), None),
+            ([0x05u8, 0x02].as_slice(), None),
+            // TCP echo of our 3-byte greeting must be rejected.
+            ([0x05u8, 0x01, 0x00].as_slice(), None),
+            // DCE/RPC header starting with version 5, minor 0, bind_nak/fault must be rejected.
+            (
+                [0x05u8, 0x00, 0x0d, 0x03, 0x10, 0x00, 0x00, 0x00].as_slice(),
+                None,
+            ),
             ([0x04u8, 0x00].as_slice(), None),
             ([0x05u8, 0x10].as_slice(), None),
         ] {
@@ -586,7 +604,7 @@ mod tests {
             let result = handshake(&mut client, ProbeKind::Socks5, 8192).await;
             match expected {
                 Some(method) => assert_eq!(result.unwrap()["auth_method"], method),
-                None => assert!(result.is_err()),
+                None => assert!(result.is_err(), "reply {reply:02x?} should be rejected"),
             }
             peer.await.unwrap();
         }
@@ -594,8 +612,16 @@ mod tests {
 
     #[tokio::test]
     async fn rtsp_requires_matching_cseq_and_status_line() {
-        for valid_cseq in [true, false] {
+        for (valid_cseq, trailing_body, include_terminator, expected_ok) in [
+            (true, b"" as &[u8], true, true),
+            (false, b"", true, false),
+            // Binary non-UTF-8 body after \r\n\r\n must not break header parsing.
+            (true, b"\xff\xfe\x00\x80", true, true),
+            // Truncated header without \r\n\r\n must be rejected.
+            (true, b"", false, false),
+        ] {
             let (mut client, mut server) = tokio::io::duplex(512);
+            let body = trailing_body.to_vec();
             let peer = tokio::spawn(async move {
                 let mut buf = [0u8; 128];
                 let n = server.read(&mut buf).await.unwrap();
@@ -610,13 +636,20 @@ mod tests {
                 } else {
                     "999999".to_owned()
                 };
-                let resp = format!(
-                    "RTSP/1.0 200 OK\r\nCSeq: {reply_cseq}\r\nPublic: OPTIONS, DESCRIBE\r\n\r\n"
-                );
-                server.write_all(resp.as_bytes()).await.unwrap();
+                let term = if include_terminator {
+                    "\r\n\r\n"
+                } else {
+                    "\r\n"
+                };
+                let mut resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {reply_cseq}\r\nPublic: OPTIONS, DESCRIBE{term}"
+                )
+                .into_bytes();
+                resp.extend_from_slice(&body);
+                server.write_all(&resp).await.unwrap();
             });
             let result = handshake(&mut client, ProbeKind::Rtsp, 8192).await;
-            if valid_cseq {
+            if expected_ok {
                 let value = result.unwrap();
                 assert_eq!(value["rtsp_version"], "1.0");
                 assert_eq!(value["status_code"], 200);

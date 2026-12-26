@@ -316,21 +316,54 @@ fn nbns_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
         return None;
     }
     let flags = u16::from_be_bytes([response[2], response[3]]);
-    // Must be a response (QR=1), query opcode (0), and standard RCODE (0..=5).
+    // RFC 1002 §4.2.18 NODE STATUS RESPONSE: QR=1, OPCODE=0, RCODE=0, QDCOUNT=0, ANCOUNT>=1.
     if flags & 0x8000 == 0 || (flags & 0x7800) != 0 {
         return None;
     }
     let rcode = flags & 0x000f;
-    if rcode > 5 {
-        return None;
-    }
     let qdcount = u16::from_be_bytes([response[4], response[5]]);
     let ancount = u16::from_be_bytes([response[6], response[7]]);
-    if qdcount > 1 || (rcode == 0 && ancount == 0) {
+    if qdcount != 0 || rcode != 0 || ancount == 0 {
         return None;
     }
-    // Reject verbatim echo of our query or truncated answer without NBSTAT RR.
-    if rcode == 0 && response.len() < 57 {
+    // Parse the answer RR_NAME (uncompressed NetBIOS/DNS label sequence ending in 0x00).
+    let mut offset = 12usize;
+    let mut labels = 0usize;
+    loop {
+        let len = *response.get(offset)?;
+        if len == 0 {
+            offset += 1;
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let next = offset.checked_add(1 + usize::from(len))?;
+        if next > response.len() || next - 12 > 255 {
+            return None;
+        }
+        offset = next;
+        labels += 1;
+    }
+    if labels == 0 {
+        return None;
+    }
+    // Validate the NBSTAT answer RR header: TYPE=0x0021, CLASS=0x0001, TTL(4), RDLENGTH(2).
+    let rr_header = response.get(offset..offset + 10)?;
+    let rr_type = u16::from_be_bytes([rr_header[0], rr_header[1]]);
+    let rr_class = u16::from_be_bytes([rr_header[2], rr_header[3]]);
+    let rdlength = usize::from(u16::from_be_bytes([rr_header[8], rr_header[9]]));
+    offset += 10;
+    if rr_type != 0x0021 || rr_class != 0x0001 || rdlength < 1 {
+        return None;
+    }
+    let rdata_end = offset.checked_add(rdlength)?;
+    if rdata_end > response.len() {
+        return None;
+    }
+    let num_names = usize::from(*response.get(offset)?);
+    let min_rdata = 1usize.checked_add(num_names.checked_mul(18)?)?;
+    if min_rdata > rdlength {
         return None;
     }
     Some(json!({
@@ -530,18 +563,86 @@ mod tests {
         assert!(sql_browser_response(&reply).is_none());
     }
 
+    fn nbns_valid_reply(tx_id: [u8; 2], num_names: u8, extra_stats_len: usize) -> Vec<u8> {
+        let rdlength = 1 + usize::from(num_names) * 18 + extra_stats_len;
+        let mut reply = vec![
+            tx_id[0], tx_id[1], 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0,
+        ];
+        // Encoded NetBIOS '*' name: 0x20, 'C', 'K', 30 * 'A', 0x00.
+        reply.push(0x20);
+        reply.extend_from_slice(b"CK");
+        reply.extend_from_slice(&[b'A'; 30]);
+        reply.push(0x00);
+        // TYPE=NBSTAT (0x0021), CLASS=IN (0x0001), TTL=0, RDLENGTH.
+        reply.extend_from_slice(&[0x00, 0x21, 0x00, 0x01, 0, 0, 0, 0]);
+        reply.extend_from_slice(&(rdlength as u16).to_be_bytes());
+        // RDATA: NUMBER_OF_NAMES + 18-byte name entries + statistics.
+        reply.push(num_names);
+        reply.extend(std::iter::repeat_n(0x20u8, usize::from(num_names) * 18));
+        reply.extend(std::iter::repeat_n(0u8, extra_stats_len));
+        reply
+    }
+
     #[test]
-    fn nbns_requires_matching_tx_id_and_response_flags() {
+    fn nbns_requires_matching_tx_id_and_valid_nbstat_answer_rr() {
         let request = Request::with_ids(Protocol::Nbns, [0xab, 0xcd, 0, 0, 0, 0, 0, 0]);
         assert!(request.identify(&request.bytes).is_none());
-        let mut reply = vec![0xab, 0xcd, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0];
-        reply.extend_from_slice(&[0u8; 50]);
+
+        let reply = nbns_valid_reply([0xab, 0xcd], 1, 46);
         let parsed = request.identify(&reply).unwrap();
         assert_eq!(parsed["confirmation"], "node_status_reply");
         assert_eq!(parsed["rcode"], 0);
         assert_eq!(parsed["answer_count"], 1);
-        reply[0] ^= 1;
-        assert!(request.identify(&reply).is_none());
+
+        // Wrong transaction ID must be rejected.
+        let mut wrong_tx = reply.clone();
+        wrong_tx[0] ^= 1;
+        assert!(request.identify(&wrong_tx).is_none());
+
+        // DNS NXDOMAIN (RCODE=3) and REFUSED (RCODE=5) replies with QDCOUNT=1, ANCOUNT=0 must be rejected.
+        for rcode in [3u8, 5u8] {
+            let mut dns_err = request.bytes.clone();
+            dns_err[2] = 0x81; // QR=1, RD=1
+            dns_err[3] = 0x80 | rcode; // RA=1, RCODE=3 or 5
+            assert!(
+                request.identify(&dns_err).is_none(),
+                "DNS error RCODE={rcode} must not match NBNS"
+            );
+        }
+
+        // Non-zero QDCOUNT or zero ANCOUNT must be rejected.
+        let mut nonzero_qd = reply.clone();
+        nonzero_qd[5] = 1;
+        assert!(request.identify(&nonzero_qd).is_none());
+        let mut zero_an = reply.clone();
+        zero_an[7] = 0;
+        assert!(request.identify(&zero_an).is_none());
+
+        // Wrong RR TYPE (e.g., DNS A record 0x0001 instead of NBSTAT 0x0021) or CLASS must be rejected.
+        let mut wrong_type = reply.clone();
+        wrong_type[47] = 0x01;
+        assert!(request.identify(&wrong_type).is_none());
+        let mut wrong_class = reply.clone();
+        wrong_class[49] = 0x03;
+        assert!(request.identify(&wrong_class).is_none());
+
+        // RDLENGTH=0, truncated RDATA, and num_names overflowing RDLENGTH must be rejected.
+        let mut zero_rdlen = nbns_valid_reply([0xab, 0xcd], 0, 0);
+        zero_rdlen[54] = 0;
+        zero_rdlen[55] = 0;
+        assert!(request.identify(&zero_rdlen).is_none());
+
+        let truncated = reply[..reply.len() - 1].to_vec();
+        assert!(request.identify(&truncated).is_none());
+
+        let mut overflowing_names = nbns_valid_reply([0xab, 0xcd], 0, 10);
+        overflowing_names[56] = 2; // Claims 2 * 18 = 36 bytes inside RDLENGTH=11.
+        assert!(request.identify(&overflowing_names).is_none());
+
+        // All-zero payload after header must be rejected.
+        let mut zero_body = vec![0xab, 0xcd, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+        zero_body.extend_from_slice(&[0u8; 50]);
+        assert!(request.identify(&zero_body).is_none());
     }
 
     #[test]

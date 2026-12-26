@@ -254,7 +254,7 @@ impl ScanPlan {
                 return Err(ScannerError::Scan("invalid domain_probe scan plan".into()));
             }
             for target in &self.domain_probe_targets {
-                if !crate::types::is_valid_dns_domain(&target.domain)
+                if !crate::types::is_valid_domain_probe_name(&target.domain)
                     || target.ip.parse::<std::net::IpAddr>().is_err()
                     || target.fallback_ips.len() > 8
                     || target
@@ -267,7 +267,7 @@ impl ScanPlan {
                     || target
                         .sni
                         .as_deref()
-                        .is_some_and(|sni| !crate::types::is_valid_dns_domain(sni))
+                        .is_some_and(|sni| !crate::types::is_valid_domain_probe_name(sni))
                 {
                     return Err(ScannerError::Scan(
                         "domain_probe plan contains an invalid target".into(),
@@ -822,8 +822,27 @@ mod tests {
         invalid.domain_probe_targets.clear();
         assert!(invalid.validate().is_err());
 
-        let mut wrong_version = valid;
+        let mut wrong_version = valid.clone();
         wrong_version.version = 1;
         assert!(wrong_version.validate().is_err());
+
+        for bad in [
+            " app.example.com",
+            "app.example.com ",
+            "app.example.com\n",
+            "app.example.com\r",
+            "app.example.com\0",
+        ] {
+            let mut bad_domain = valid.clone();
+            bad_domain.domain_probe_targets[0].domain = bad.into();
+            assert!(
+                bad_domain.validate().is_err(),
+                "domain {bad:?} must be rejected"
+            );
+
+            let mut bad_sni = valid.clone();
+            bad_sni.domain_probe_targets[0].sni = Some(bad.into());
+            assert!(bad_sni.validate().is_err(), "sni {bad:?} must be rejected");
+        }
     }
 }

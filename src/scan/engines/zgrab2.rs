@@ -812,6 +812,9 @@ async fn run_zgrab_attempts(
     progress_ctx: ProgressContext,
 ) -> Result<ProcessOutcome, ScannerError> {
     let input = build_zgrab_input(attempts);
+    if input.is_empty() {
+        return Ok(ProcessOutcome::Completed(Vec::new()));
+    }
 
     let config_file = TempZgrabConfig::create(config, attempts).await?;
     let started_at = Instant::now();
@@ -1206,10 +1209,29 @@ pub(in crate::scan) async fn run_domain_attempts(
 fn build_zgrab_input(attempts: &[ProbeAttempt]) -> String {
     let mut input = String::new();
     for attempt in attempts {
+        if attempt.ip.contains([',', '\r', '\n', '\0']) {
+            tracing::warn!(
+                ip = %attempt.ip,
+                "skipping zgrab2 attempt with unsafe ip characters"
+            );
+            continue;
+        }
+        let domain = match attempt.domain.as_deref() {
+            Some(value) if value.contains([',', '\r', '\n', '\0']) => {
+                tracing::warn!(
+                    ip = %attempt.ip,
+                    port = attempt.port,
+                    "skipping zgrab2 attempt with unsafe domain characters"
+                );
+                continue;
+            }
+            Some(value) => value.trim(),
+            None => "",
+        };
         input.push_str(&format!(
             "{},{},{},{}\n",
             attempt.ip,
-            attempt.domain.as_deref().unwrap_or(""),
+            domain,
             attempt.probe.name(),
             attempt.port
         ));
@@ -1869,6 +1891,43 @@ while true; do printf '{}\n'; sleep 0.05; done
             },
         ]);
         assert_eq!(input, "192.0.2.1,,ssh,2222\n2001:db8::1,,https,10443\n");
+    }
+
+    #[test]
+    fn build_zgrab_input_rejects_csv_and_control_delimiters_in_domain() {
+        let input = build_zgrab_input(&[
+            ProbeAttempt {
+                ip: "203.0.113.10".into(),
+                port: 443,
+                probe: ProbeKind::Https,
+                domain: Some("safe.example.com".into()),
+            },
+            ProbeAttempt {
+                ip: "203.0.113.10".into(),
+                port: 443,
+                probe: ProbeKind::Https,
+                domain: Some("bad,domain.example".into()),
+            },
+            ProbeAttempt {
+                ip: "203.0.113.10".into(),
+                port: 443,
+                probe: ProbeKind::Https,
+                domain: Some("bad.example\n127.0.0.1,,http,80".into()),
+            },
+            ProbeAttempt {
+                ip: "203.0.113.10".into(),
+                port: 443,
+                probe: ProbeKind::Https,
+                domain: Some("bad.example\r".into()),
+            },
+            ProbeAttempt {
+                ip: "203.0.113.10".into(),
+                port: 443,
+                probe: ProbeKind::Https,
+                domain: Some("bad.example\0".into()),
+            },
+        ]);
+        assert_eq!(input, "203.0.113.10,safe.example.com,https,443\n");
     }
 
     #[test]
