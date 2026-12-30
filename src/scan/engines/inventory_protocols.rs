@@ -12,6 +12,10 @@ enum Protocol {
     Nbns,
     Sip,
     MemcachedUdp,
+    Ike,
+    Ipmi,
+    Cldap,
+    L2tp,
 }
 
 pub(super) struct Request {
@@ -92,6 +96,80 @@ impl Request {
                 bytes.extend_from_slice(b"version\r\n");
                 bytes
             }
+            Protocol::Ike => {
+                // RFC 7296 minimal IKEv2 IKE_SA_INIT with non-zero random 8-byte Initiator SPI.
+                ids[0] |= 0x01;
+                let mut sa = vec![
+                    // SA payload header: Next=Nonce(40), Critical=0, Len=44
+                    40, 0, 0, 44,
+                    // Proposal #1: Last=0, Res=0, Len=40, Num=1, Proto=IKE(1), SPIsize=0, Transforms=4
+                    0, 0, 0, 40, 1, 1, 0, 4,
+                    // Transform 1: ENCR AES-CBC (12), Key Length=128 (0x800e 0x0080)
+                    3, 0, 0, 12, 1, 0, 0, 12, 0x80, 0x0e, 0x00, 0x80,
+                    // Transform 2: PRF HMAC-SHA2-256 (5)
+                    3, 0, 0, 8, 2, 0, 0, 5, // Transform 3: INTEG HMAC-SHA2-256-128 (12)
+                    3, 0, 0, 8, 3, 0, 0, 12, // Transform 4: DH Group 14 MODP-2048 (14)
+                    0, 0, 0, 8, 4, 0, 0, 14,
+                ];
+                // Minimal Nonce payload: Next=0, Critical=0, Len=20 (4 hdr + 16 nonce bytes)
+                let mut nonce = vec![0, 0, 0, 20];
+                nonce.extend_from_slice(&ids);
+                nonce.extend_from_slice(&ids);
+                let total_len = (28 + sa.len() + nonce.len()) as u32;
+                let mut bytes = Vec::with_capacity(total_len as usize);
+                bytes.extend_from_slice(&ids); // Initiator SPI
+                bytes.extend_from_slice(&[0u8; 8]); // Responder SPI
+                bytes.extend_from_slice(&[33, 0x20, 34, 0x08]); // Next=SA, IKEv2, IKE_SA_INIT, Initiator
+                bytes.extend_from_slice(&0u32.to_be_bytes()); // Message ID 0
+                bytes.extend_from_slice(&total_len.to_be_bytes());
+                bytes.append(&mut sa);
+                bytes.extend_from_slice(&nonce);
+                bytes
+            }
+            Protocol::Ipmi => {
+                // RMCP v6 / ASF Presence Ping (DSP0136 / IPMI 2.0 §13.2) with random tag.
+                ids[0] = (ids[0] & 0x7f) | 0x01;
+                vec![
+                    0x06, 0x00, 0xff, 0x06, // RMCP header: v6, res, no-ack, ASF class
+                    0x00, 0x00, 0x11, 0xbe, // IANA Enterprise: ASF (4542)
+                    0x80, ids[0], 0x00, 0x00, // Presence Ping, random tag, res, data len 0
+                ]
+            }
+            Protocol::Cldap => {
+                // Connectionless LDAPv3 Root DSE base search (objectClass=*, attr 1.1).
+                ids[0] = (ids[0] & 0x3f) | 0x40;
+                let mut bytes = vec![0x30, 45, 0x02, 4];
+                bytes.extend_from_slice(&ids[..4]);
+                bytes.extend_from_slice(&[
+                    0x63, 37, 0x04, 0, 0x0a, 1, 0, 0x0a, 1, 0, 0x02, 1, 1, 0x02, 1, 2, 0x01, 1,
+                    0xff, 0x87, 11,
+                ]);
+                bytes.extend_from_slice(b"objectClass");
+                bytes.extend_from_slice(&[0x30, 5, 0x04, 3, b'1', b'.', b'1']);
+                bytes
+            }
+            Protocol::L2tp => {
+                // RFC 2661 L2TPv2 SCCRQ with random non-zero Assigned Tunnel ID.
+                ids[0] |= 0x01;
+                let mut bytes = vec![
+                    0xc8, 0x02, 0x00, 54, // T=1, L=1, S=1, Ver=2, Length=54
+                    0x00, 0x00, 0x00, 0x00, // Tunnel ID=0, Session ID=0
+                    0x00, 0x00, 0x00, 0x00, // Ns=0, Nr=0
+                    // AVP 0: Message Type = SCCRQ (1)
+                    0x80, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                    // AVP 2: Protocol Version = 1.0
+                    0x80, 0x08, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00,
+                    // AVP 7: Host Name = "nm"
+                    0x80, 0x08, 0x00, 0x00, 0x00, 0x07, b'n', b'm',
+                    // AVP 3: Framing Capabilities = async + sync
+                    0x80, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03,
+                    // AVP 9: Assigned Tunnel ID
+                    0x80, 0x08, 0x00, 0x00, 0x00, 0x09, ids[0], ids[1],
+                ];
+                let len = bytes.len() as u16;
+                bytes[2..4].copy_from_slice(&len.to_be_bytes());
+                bytes
+            }
         };
         Self {
             protocol,
@@ -109,6 +187,10 @@ impl Request {
             "nbns" => Protocol::Nbns,
             "sip" => Protocol::Sip,
             "memcached_udp" => Protocol::MemcachedUdp,
+            "ike" => Protocol::Ike,
+            "ipmi" => Protocol::Ipmi,
+            "cldap" => Protocol::Cldap,
+            "l2tp" => Protocol::L2tp,
             _ => return Ok(None),
         };
         Self::new(protocol).map(Some)
@@ -132,6 +214,10 @@ impl Request {
             Protocol::Nbns => nbns_response(response, &self.ids),
             Protocol::Sip => sip_response(response, &self.ids),
             Protocol::MemcachedUdp => memcached_udp_response(response, &self.ids),
+            Protocol::Ike => ike_response(response, &self.ids, &self.bytes),
+            Protocol::Ipmi => ipmi_response(response, &self.ids),
+            Protocol::Cldap => cldap_response(response, &self.ids),
+            Protocol::L2tp => l2tp_response(response, &self.ids),
         }
     }
 }
@@ -439,6 +525,196 @@ fn memcached_udp_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
     }))
 }
 
+fn ike_response(response: &[u8], ids: &[u8; 8], request: &[u8]) -> Option<Value> {
+    if response.len() < 28 || response.len() > 8192 || response == request {
+        return None;
+    }
+    if response[..8] != ids[..8] {
+        return None;
+    }
+    let declared_len =
+        u32::from_be_bytes([response[24], response[25], response[26], response[27]]) as usize;
+    if declared_len != response.len() {
+        return None;
+    }
+    let next_payload = response[16];
+    let version = response[17];
+    let major = version >> 4;
+    let minor = version & 0x0f;
+    let exchange_type = response[18];
+    let flags = response[19];
+    let msg_id = u32::from_be_bytes([response[20], response[21], response[22], response[23]]);
+    if next_payload == 0 {
+        return None;
+    }
+    match major {
+        2 => {
+            // IKEv2 response: Response bit (0x20) set, Initiator bit (0x08) clear, msg_id == 0.
+            if flags & 0x20 == 0 || flags & 0x08 != 0 || msg_id != 0 {
+                return None;
+            }
+            if !matches!(exchange_type, 34 | 37) {
+                return None;
+            }
+        }
+        1 => {
+            // IKEv1 fallback (e.g. Informational INVALID_MAJOR_VERSION).
+            if !matches!(exchange_type, 2 | 4 | 5) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    // Walk payload chain to verify structural framing reaches exact packet end.
+    let mut offset = 28usize;
+    let mut current_type = next_payload;
+    let mut payloads = 0usize;
+    while current_type != 0 {
+        if payloads >= 32 || offset + 4 > response.len() {
+            return None;
+        }
+        let next = response[offset];
+        let payload_len = usize::from(u16::from_be_bytes([
+            response[offset + 2],
+            response[offset + 3],
+        ]));
+        if payload_len < 4 || offset + payload_len > response.len() {
+            return None;
+        }
+        offset += payload_len;
+        current_type = next;
+        payloads += 1;
+    }
+    if offset != response.len() {
+        return None;
+    }
+    Some(json!({
+        "confirmation": "ike_response",
+        "ike_version": format!("{major}.{minor}"),
+        "exchange_type": exchange_type
+    }))
+}
+
+fn ipmi_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    // RMCP v6 / ASF Presence Pong: 4-byte RMCP + 8-byte ASF header + 16-byte Pong payload = 28 bytes.
+    if response.len() != 28 {
+        return None;
+    }
+    if response[..4] != [0x06, 0x00, 0xff, 0x06]
+        || response[4..8] != [0x00, 0x00, 0x11, 0xbe]
+        || response[8] != 0x40
+        || response[9] != ids[0]
+        || response[10] != 0x00
+        || response[11] != 0x10
+    {
+        return None;
+    }
+    let ipmi_supported = response[20] & 0x80 != 0;
+    Some(json!({
+        "confirmation": "rmcp_asf_pong",
+        "rmcp_version": 6,
+        "ipmi_supported": ipmi_supported
+    }))
+}
+
+fn cldap_response(mut response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    let mut frame = ber_value(&mut response, 0x30)?;
+    if !response.is_empty() || ber_value(&mut frame, 0x02)? != &ids[..4] {
+        return None;
+    }
+    match frame.first().copied()? {
+        0x64 => {
+            let mut entry = ber_value(&mut frame, 0x64)?;
+            ber_value(&mut entry, 0x04)?;
+            ber_value(&mut entry, 0x30)?;
+            let controls_ok =
+                frame.is_empty() || (ber_value(&mut frame, 0xa0).is_some() && frame.is_empty());
+            if !entry.is_empty() || !controls_ok {
+                return None;
+            }
+            Some(json!({
+                "confirmation": "root_dse_search_entry"
+            }))
+        }
+        0x65 => {
+            let mut result = ber_value(&mut frame, 0x65)?;
+            let [code @ 0..=127] = *ber_value(&mut result, 0x0a)? else {
+                return None;
+            };
+            ber_value(&mut result, 0x04)?;
+            ber_value(&mut result, 0x04)?;
+            if result.first() == Some(&0xa3) {
+                ber_value(&mut result, 0xa3)?;
+            }
+            let controls_ok =
+                frame.is_empty() || (ber_value(&mut frame, 0xa0).is_some() && frame.is_empty());
+            if !result.is_empty() || !controls_ok {
+                return None;
+            }
+            Some(json!({
+                "confirmation": "root_dse_search_done",
+                "result_code": code
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn l2tp_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
+    if response.len() < 20 || response.len() > 8192 {
+        return None;
+    }
+    // Control bit (0x80), Length bit (0x40), Sequence bit (0x08), Version 2.
+    if response[0] & 0xc8 != 0xc8 || (response[1] & 0x0f) != 2 {
+        return None;
+    }
+    let declared_len = usize::from(u16::from_be_bytes([response[2], response[3]]));
+    if declared_len != response.len() {
+        return None;
+    }
+    // Responder MUST set header Tunnel ID to our Assigned Tunnel ID, Session ID = 0, Nr = 1.
+    if response[4..6] != ids[..2]
+        || response[6..8] != [0x00, 0x00]
+        || response[10..12] != [0x00, 0x01]
+    {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut message_type: Option<&'static str> = None;
+    let mut avp_index = 0usize;
+    while offset < response.len() {
+        if avp_index >= 64 || offset + 6 > response.len() {
+            return None;
+        }
+        let flags_len = u16::from_be_bytes([response[offset], response[offset + 1]]);
+        let avp_len = usize::from(flags_len & 0x03ff);
+        let vendor = u16::from_be_bytes([response[offset + 2], response[offset + 3]]);
+        let attr = u16::from_be_bytes([response[offset + 4], response[offset + 5]]);
+        if avp_len < 6 || offset + avp_len > response.len() {
+            return None;
+        }
+        if avp_index == 0 {
+            if vendor != 0 || attr != 0 || avp_len != 8 {
+                return None;
+            }
+            let value = u16::from_be_bytes([response[offset + 6], response[offset + 7]]);
+            message_type = match value {
+                2 => Some("sccrp"),
+                4 => Some("stopccn"),
+                _ => return None,
+            };
+        }
+        offset += avp_len;
+        avp_index += 1;
+    }
+    let message_type = message_type?;
+    Some(json!({
+        "confirmation": "l2tp_control",
+        "protocol_version": 2,
+        "message_type": message_type
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +950,136 @@ mod tests {
         assert_eq!(parsed["server_version"], "1.6.38");
         reply[0] ^= 1;
         assert!(request.identify(&reply).is_none());
+    }
+
+    #[test]
+    fn ike_correlates_spi_and_validates_payload_chain() {
+        let request = Request::with_ids(Protocol::Ike, [0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8]);
+        assert!(request.identify(&request.bytes).is_none());
+
+        // Valid IKEv2 IKE_SA_INIT Notify (NO_PROPOSAL_CHOSEN) response.
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&request.ids);
+        reply.extend_from_slice(&[0xaa; 8]); // Responder SPI
+        reply.extend_from_slice(&[41, 0x20, 34, 0x20]); // Next=Notify, v2.0, IKE_SA_INIT, Response
+        reply.extend_from_slice(&0u32.to_be_bytes());
+        reply.extend_from_slice(&36u32.to_be_bytes());
+        reply.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 14]); // Notify payload (8 bytes)
+        let parsed = request.identify(&reply).unwrap();
+        assert_eq!(parsed["ike_version"], "2.0");
+        assert_eq!(parsed["exchange_type"], 34);
+
+        // Wrong SPI rejected.
+        let mut wrong_spi = reply.clone();
+        wrong_spi[0] ^= 0xff;
+        assert!(request.identify(&wrong_spi).is_none());
+
+        // Truncated payload chain rejected.
+        let mut bad_len = reply.clone();
+        bad_len[31] = 12;
+        assert!(request.identify(&bad_len).is_none());
+    }
+
+    #[test]
+    fn ipmi_validates_asf_presence_pong_tag_and_length() {
+        let request = Request::with_ids(Protocol::Ipmi, [0x42, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(request.identify(&request.bytes).is_none());
+
+        let mut pong = vec![
+            0x06,
+            0x00,
+            0xff,
+            0x06,
+            0x00,
+            0x00,
+            0x11,
+            0xbe,
+            0x40,
+            request.ids[0],
+            0x00,
+            0x10,
+        ];
+        pong.extend_from_slice(&[
+            0x00, 0x00, 0x11, 0xbe, 0, 0, 0, 0, 0x81, 0x00, 0, 0, 0, 0, 0, 0,
+        ]);
+        let parsed = request.identify(&pong).unwrap();
+        assert_eq!(parsed["ipmi_supported"], true);
+
+        let mut wrong_tag = pong.clone();
+        wrong_tag[9] ^= 1;
+        assert!(request.identify(&wrong_tag).is_none());
+        assert!(request.identify(&pong[..27]).is_none());
+    }
+
+    #[test]
+    fn cldap_correlates_message_id_and_rejects_mismatch() {
+        let request = Request::with_ids(Protocol::Cldap, [0x51, 0x02, 0x03, 0x04, 0, 0, 0, 0]);
+        assert!(request.identify(&request.bytes).is_none());
+
+        let done = message(
+            0x30,
+            &[
+                &message(0x02, &[&request.ids[..4]]),
+                &message(0x65, &[&[0x0a, 1, 0], &[0x04, 0], &[0x04, 0]]),
+            ],
+        );
+        let parsed = request.identify(&done).unwrap();
+        assert_eq!(parsed["confirmation"], "root_dse_search_done");
+        assert_eq!(parsed["result_code"], 0);
+
+        let entry = message(
+            0x30,
+            &[
+                &message(0x02, &[&request.ids[..4]]),
+                &message(0x64, &[&[0x04, 0], &[0x30, 0]]),
+            ],
+        );
+        assert_eq!(
+            request.identify(&entry).unwrap()["confirmation"],
+            "root_dse_search_entry"
+        );
+
+        let mut wrong_id = done.clone();
+        wrong_id[4] ^= 1;
+        assert!(request.identify(&wrong_id).is_none());
+    }
+
+    #[test]
+    fn l2tp_correlates_assigned_tunnel_id_and_avp_framing() {
+        let request = Request::with_ids(Protocol::L2tp, [0x33, 0x44, 0, 0, 0, 0, 0, 0]);
+        assert!(request.identify(&request.bytes).is_none());
+
+        let reply = vec![
+            0xc8,
+            0x02,
+            0x00,
+            20, // Control, Length, Seq, v2, len=20
+            request.ids[0],
+            request.ids[1],
+            0x00,
+            0x00, // Tunnel ID matches, Session=0
+            0x00,
+            0x00,
+            0x00,
+            0x01, // Ns=0, Nr=1
+            0x80,
+            0x08,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x02, // Message Type = SCCRP (2)
+        ];
+        let parsed = request.identify(&reply).unwrap();
+        assert_eq!(parsed["message_type"], "sccrp");
+
+        let mut wrong_tid = reply.clone();
+        wrong_tid[4] ^= 1;
+        assert!(request.identify(&wrong_tid).is_none());
+
+        let mut wrong_nr = reply.clone();
+        wrong_nr[11] = 0;
+        assert!(request.identify(&wrong_nr).is_none());
     }
 }

@@ -25,6 +25,10 @@ pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ProbeKind::Nats => nats(stream, limit).await,
         ProbeKind::Socks5 => socks5(stream, limit).await,
         ProbeKind::Rtsp => rtsp(stream, limit).await,
+        ProbeKind::Kafka => kafka(stream, limit).await,
+        ProbeKind::Cassandra => cassandra(stream, limit).await,
+        ProbeKind::ClickhouseNative => clickhouse_native(stream, limit).await,
+        ProbeKind::Rsync => rsync(stream, limit).await,
         _ => Err(invalid()),
     }
 }
@@ -426,6 +430,363 @@ async fn rtsp<S: AsyncRead + AsyncWrite + Unpin>(
     }))
 }
 
+async fn kafka<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    let mut corr_id = [0u8; 4];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut corr_id)
+        .map_err(|_| io::Error::other("platform random source unavailable"))?;
+    corr_id[0] = (corr_id[0] & 0x3f) | 0x40;
+    // Kafka ApiVersions Request v0 (API key 18), client_id "nm".
+    let mut request = Vec::with_capacity(16);
+    request.extend_from_slice(&12u32.to_be_bytes());
+    request.extend_from_slice(&18u16.to_be_bytes());
+    request.extend_from_slice(&0u16.to_be_bytes());
+    request.extend_from_slice(&corr_id);
+    request.extend_from_slice(&2u16.to_be_bytes());
+    request.extend_from_slice(b"nm");
+    stream.write_all(&request).await?;
+
+    let size = stream.read_u32().await? as usize;
+    if !(10..=limit).contains(&size) {
+        return Err(invalid());
+    }
+    let mut body = vec![0u8; size];
+    stream.read_exact(&mut body).await?;
+    if body[..4] != corr_id {
+        return Err(invalid());
+    }
+    let error_code = i16::from_be_bytes([body[4], body[5]]);
+    if error_code != 0 && error_code != 35 {
+        return Err(invalid());
+    }
+    let api_count = i32::from_be_bytes([body[6], body[7], body[8], body[9]]);
+    if api_count < 0 {
+        return Err(invalid());
+    }
+    let entries = &body[10..];
+    let expected_len = (api_count as usize).checked_mul(6).ok_or_else(invalid)?;
+    if entries.len() != expected_len {
+        return Err(invalid());
+    }
+    let mut saw_api_versions = false;
+    for chunk in entries.chunks_exact(6) {
+        let key = i16::from_be_bytes([chunk[0], chunk[1]]);
+        let min_v = i16::from_be_bytes([chunk[2], chunk[3]]);
+        let max_v = i16::from_be_bytes([chunk[4], chunk[5]]);
+        if key < 0 || min_v < 0 || max_v < min_v {
+            return Err(invalid());
+        }
+        if key == 18 {
+            saw_api_versions = true;
+        }
+    }
+    if error_code == 0 && (api_count == 0 || !saw_api_versions) {
+        return Err(invalid());
+    }
+    Ok(json!({
+        "confirmation": "api_versions",
+        "error_code": error_code,
+        "api_count": api_count
+    }))
+}
+
+fn cql_string<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    let (len_bytes, tail) = input.split_at_checked(2)?;
+    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    let (raw, tail) = tail.split_at_checked(len)?;
+    *input = tail;
+    std::str::from_utf8(raw).ok()
+}
+
+async fn cassandra<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    let mut stream_id = [0u8; 2];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut stream_id)
+        .map_err(|_| io::Error::other("platform random source unavailable"))?;
+    stream_id[0] = (stream_id[0] & 0x3f) | 0x40;
+    // CQL Native Protocol v4 OPTIONS request (9-byte header, empty body).
+    let request = [
+        0x04,
+        0x00,
+        stream_id[0],
+        stream_id[1],
+        0x05,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ];
+    stream.write_all(&request).await?;
+
+    let mut header = [0u8; 9];
+    stream.read_exact(&mut header).await?;
+    let version = header[0];
+    let flags = header[1];
+    let opcode = header[4];
+    let length = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if version & 0x80 == 0
+        || !(3..=5).contains(&(version & 0x7f))
+        || flags & 0x01 != 0
+        || header[2..4] != stream_id
+        || opcode != 0x06
+        || !(2..=limit).contains(&length)
+    {
+        return Err(invalid());
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await?;
+    let mut cursor = body.as_slice();
+    let (count_bytes, tail) = cursor.split_at_checked(2).ok_or_else(invalid)?;
+    cursor = tail;
+    let entry_count = usize::from(u16::from_be_bytes([count_bytes[0], count_bytes[1]]));
+    if !(1..=64).contains(&entry_count) {
+        return Err(invalid());
+    }
+    let mut cql_version: Option<String> = None;
+    for _ in 0..entry_count {
+        let key = cql_string(&mut cursor).ok_or_else(invalid)?;
+        if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(invalid());
+        }
+        let (val_count_bytes, tail) = cursor.split_at_checked(2).ok_or_else(invalid)?;
+        cursor = tail;
+        let val_count = usize::from(u16::from_be_bytes([val_count_bytes[0], val_count_bytes[1]]));
+        if val_count > 64 {
+            return Err(invalid());
+        }
+        for _ in 0..val_count {
+            let value = cql_string(&mut cursor).ok_or_else(invalid)?;
+            if key == "CQL_VERSION"
+                && cql_version.is_none()
+                && !value.is_empty()
+                && value.len() <= 32
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+            {
+                cql_version = Some(value.to_owned());
+            }
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(invalid());
+    }
+    let cql_version = cql_version.ok_or_else(invalid)?;
+    Ok(json!({
+        "confirmation": "cql_supported",
+        "protocol_version": version & 0x7f,
+        "cql_version": cql_version
+    }))
+}
+
+fn push_varuint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn push_clickhouse_string(out: &mut Vec<u8>, text: &[u8]) {
+    push_varuint(out, text.len() as u64);
+    out.extend_from_slice(text);
+}
+
+fn read_varuint(input: &mut &[u8]) -> Option<u64> {
+    let mut result = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, tail) = input.split_first()?;
+        *input = tail;
+        result |= u64::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn read_clickhouse_string<'a>(input: &mut &'a [u8], max_len: usize) -> Option<&'a str> {
+    let len = usize::try_from(read_varuint(input)?).ok()?;
+    if len > max_len {
+        return None;
+    }
+    let (raw, tail) = input.split_at_checked(len)?;
+    *input = tail;
+    std::str::from_utf8(raw).ok()
+}
+
+fn parse_clickhouse_response(raw: &[u8]) -> Option<Value> {
+    let mut cursor = raw;
+    let packet_type = read_varuint(&mut cursor)?;
+    match packet_type {
+        // Server::Hello (0)
+        0 => {
+            let server_name = read_clickhouse_string(&mut cursor, 64)?;
+            if server_name.is_empty()
+                || !server_name
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() || b == b' ')
+                || !server_name.to_ascii_lowercase().contains("clickhouse")
+            {
+                return None;
+            }
+            let major = read_varuint(&mut cursor)?;
+            let minor = read_varuint(&mut cursor)?;
+            let revision = read_varuint(&mut cursor)?;
+            if !(1..=1000).contains(&major)
+                || minor > 1000
+                || !(50_000..=1_000_000).contains(&revision)
+            {
+                return None;
+            }
+            Some(json!({
+                "confirmation": "server_hello",
+                "server_name": server_name,
+                "server_version": format!("{major}.{minor}"),
+                "protocol_revision": revision
+            }))
+        }
+        // Server::Exception (2)
+        2 => {
+            let (code_bytes, tail) = cursor.split_at_checked(4)?;
+            cursor = tail;
+            let code =
+                i32::from_le_bytes([code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3]]);
+            if !(1..=10_000).contains(&code) {
+                return None;
+            }
+            let name = read_clickhouse_string(&mut cursor, 128)?;
+            if !name.starts_with("DB::") && !name.starts_with("Poco::") {
+                return None;
+            }
+            // Validate bounded message & stack_trace UTF-8 without retaining sensitive payloads.
+            let _message = read_clickhouse_string(&mut cursor, 4096)?;
+            let _stack_trace = read_clickhouse_string(&mut cursor, 8192)?;
+            let (&nested, _) = cursor.split_first()?;
+            if nested > 1 {
+                return None;
+            }
+            Some(json!({
+                "confirmation": "server_exception",
+                "error_code": code,
+                "auth_required": matches!(code, 192 | 516)
+            }))
+        }
+        _ => None,
+    }
+}
+
+async fn clickhouse_native<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    // Client::Hello (0) with empty database, user, and password; immediately closes after reply.
+    let mut request = Vec::with_capacity(32);
+    push_varuint(&mut request, 0);
+    push_clickhouse_string(&mut request, b"nm");
+    push_varuint(&mut request, 24);
+    push_varuint(&mut request, 1);
+    push_varuint(&mut request, 54451);
+    push_clickhouse_string(&mut request, b"");
+    push_clickhouse_string(&mut request, b"");
+    push_clickhouse_string(&mut request, b"");
+    stream.write_all(&request).await?;
+
+    let max_bytes = limit.min(8192);
+    let mut raw = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    while raw.len() < max_bytes {
+        let want = (max_bytes - raw.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(parsed) = parse_clickhouse_response(&raw) {
+            return Ok(parsed);
+        }
+    }
+    parse_clickhouse_response(&raw).ok_or_else(invalid)
+}
+
+async fn rsync<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    // Server-first greeting: "@RSYNCD: <major>[.<minor>][ <digests>]\n".
+    let max_bytes = limit.min(256);
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    while buf.len() < max_bytes {
+        let want = (max_bytes - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        let prev_len = buf.len();
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
+            buf.truncate(prev_len + rel + 1);
+            break;
+        }
+    }
+    if !buf.ends_with(b"\n") {
+        return Err(invalid());
+    }
+    let line = std::str::from_utf8(&buf).map_err(|_| invalid())?;
+    let rest = line
+        .strip_prefix("@RSYNCD: ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .ok_or_else(invalid)?;
+    let mut parts = rest.split_whitespace();
+    let version = parts.next().ok_or_else(invalid)?;
+    let mut ver_parts = version.split('.');
+    let major: u16 = ver_parts
+        .next()
+        .and_then(|p| {
+            (!p.is_empty() && p.len() <= 2)
+                .then(|| p.parse().ok())
+                .flatten()
+        })
+        .filter(|v| (1..=99).contains(v))
+        .ok_or_else(invalid)?;
+    let _ = major;
+    if let Some(minor) = ver_parts.next() {
+        let _: u16 = (!minor.is_empty() && minor.len() <= 2)
+            .then(|| minor.parse().ok())
+            .flatten()
+            .filter(|v| *v <= 99)
+            .ok_or_else(invalid)?;
+    }
+    if ver_parts.next().is_some() {
+        return Err(invalid());
+    }
+    for digest in parts {
+        if digest.len() > 32
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(json!({
+        "confirmation": "rsyncd_greeting",
+        "protocol_version": version
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +1016,153 @@ mod tests {
                 assert_eq!(value["status_code"], 200);
             } else {
                 assert!(result.is_err());
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn kafka_correlates_api_versions_and_rejects_mismatch() {
+        for (wrong_corr, missing_key18, expected_ok) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 16];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req[..8], &[0, 0, 0, 12, 0, 18, 0, 0]);
+                let mut corr = [req[8], req[9], req[10], req[11]];
+                if wrong_corr {
+                    corr[0] ^= 1;
+                }
+                let key = if missing_key18 { 3u16 } else { 18u16 };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&16u32.to_be_bytes());
+                resp.extend_from_slice(&corr);
+                resp.extend_from_slice(&0i16.to_be_bytes());
+                resp.extend_from_slice(&1i32.to_be_bytes());
+                resp.extend_from_slice(&key.to_be_bytes());
+                resp.extend_from_slice(&0i16.to_be_bytes());
+                resp.extend_from_slice(&3i16.to_be_bytes());
+                server.write_all(&resp).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::Kafka, 8192).await;
+            if expected_ok {
+                let value = result.unwrap();
+                assert_eq!(value["confirmation"], "api_versions");
+                assert_eq!(value["api_count"], 1);
+            } else {
+                assert!(result.is_err());
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cassandra_validates_cql_supported_multimap() {
+        for (wrong_stream, missing_cql_version, expected_ok) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 9];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], 0x04);
+                assert_eq!(req[4], 0x05);
+                let mut sid = [req[2], req[3]];
+                if wrong_stream {
+                    sid[0] ^= 1;
+                }
+                let key = if missing_cql_version {
+                    b"COMPRESSION".as_slice()
+                } else {
+                    b"CQL_VERSION".as_slice()
+                };
+                let val = b"3.4.6";
+                let mut body = Vec::new();
+                body.extend_from_slice(&1u16.to_be_bytes());
+                body.extend_from_slice(&(key.len() as u16).to_be_bytes());
+                body.extend_from_slice(key);
+                body.extend_from_slice(&1u16.to_be_bytes());
+                body.extend_from_slice(&(val.len() as u16).to_be_bytes());
+                body.extend_from_slice(val);
+                let mut header = vec![0x84, 0x00, sid[0], sid[1], 0x06];
+                header.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                server.write_all(&header).await.unwrap();
+                server.write_all(&body).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::Cassandra, 8192).await;
+            if expected_ok {
+                let value = result.unwrap();
+                assert_eq!(value["protocol_version"], 4);
+                assert_eq!(value["cql_version"], "3.4.6");
+            } else {
+                assert!(result.is_err());
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn clickhouse_native_accepts_hello_and_auth_exception() {
+        let mut hello = Vec::new();
+        push_varuint(&mut hello, 0);
+        push_clickhouse_string(&mut hello, b"ClickHouse");
+        push_varuint(&mut hello, 24);
+        push_varuint(&mut hello, 8);
+        push_varuint(&mut hello, 54469);
+
+        let mut auth_err = Vec::new();
+        push_varuint(&mut auth_err, 2);
+        auth_err.extend_from_slice(&516i32.to_le_bytes());
+        push_clickhouse_string(&mut auth_err, b"DB::Exception");
+        push_clickhouse_string(&mut auth_err, b"Authentication failed");
+        push_clickhouse_string(&mut auth_err, b"");
+        auth_err.push(0);
+
+        for (reply, expected_confirmation) in [
+            (hello, Some("server_hello")),
+            (auth_err, Some("server_exception")),
+            (b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), None),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 64];
+                let n = server.read(&mut req).await.unwrap();
+                assert!(n > 8 && req[0] == 0);
+                server.write_all(&reply).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::ClickhouseNative, 8192).await;
+            match expected_confirmation {
+                Some(conf) => assert_eq!(result.unwrap()["confirmation"], conf),
+                None => assert!(result.is_err()),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rsync_validates_greeting_line_and_rejects_noise() {
+        for (line, expected) in [
+            ("@RSYNCD: 31.0\n", Some("31.0")),
+            ("@RSYNCD: 32.0 sha512 sha256 md5\n", Some("32.0")),
+            ("@RSYNCD: 29\n", Some("29")),
+            ("@RSYNCD: invalid\n", None),
+            ("SSH-2.0-OpenSSH_9.6\r\n", None),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let bytes = line.as_bytes().to_vec();
+            let peer = tokio::spawn(async move {
+                server.write_all(&bytes).await.unwrap();
+            });
+            let result = handshake(&mut client, ProbeKind::Rsync, 8192).await;
+            match expected {
+                Some(ver) => assert_eq!(result.unwrap()["protocol_version"], ver),
+                None => assert!(result.is_err()),
             }
             peer.await.unwrap();
         }

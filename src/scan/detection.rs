@@ -46,6 +46,10 @@ pub(crate) enum ProbeKind {
     Nats,
     Socks5,
     Rtsp,
+    Kafka,
+    Cassandra,
+    ClickhouseNative,
+    Rsync,
 }
 
 pub(crate) const FALLBACK_WAVE_SIZE: usize = 7;
@@ -60,7 +64,7 @@ enum ProbeEngine {
 impl ProbeKind {
     pub(crate) const AUTOMATIC_PROBE_COUNT: usize = Self::ALL.len();
 
-    pub(crate) const INVENTORY_ONLY: [Self; 10] = [
+    pub(crate) const INVENTORY_ONLY: [Self; 14] = [
         Self::Ldap,
         Self::Ldaps,
         Self::Amqp,
@@ -71,9 +75,13 @@ impl ProbeKind {
         Self::Nats,
         Self::Socks5,
         Self::Rtsp,
+        Self::Kafka,
+        Self::Cassandra,
+        Self::ClickhouseNative,
+        Self::Rsync,
     ];
 
-    pub(crate) const ALL: [Self; 41] = [
+    pub(crate) const ALL: [Self; 45] = [
         Self::Modbus,
         Self::Enip,
         Self::S7,
@@ -115,9 +123,13 @@ impl ProbeKind {
         Self::Nats,
         Self::Socks5,
         Self::Rtsp,
+        Self::Kafka,
+        Self::Cassandra,
+        Self::ClickhouseNative,
+        Self::Rsync,
     ];
 
-    const ADAPTIVE_FALLBACK: [Self; 28] = [
+    const ADAPTIVE_FALLBACK: [Self; 32] = [
         // Wave 1 (External/zgrab2): high-hit-rate databases, caches, remote binary protocols.
         Self::Redis,
         Self::Mysql,
@@ -130,10 +142,12 @@ impl ProbeKind {
         Self::Mssql,
         Self::Rpcbind,
         Self::ElasticsearchTransport,
+        Self::Kafka,
+        Self::Cassandra,
+        Self::ClickhouseNative,
         Self::Nats,
         Self::Socks5,
         Self::Rtsp,
-        Self::Mqtt,
         // Wave 3 (External/zgrab2): text/mail/remote protocols.
         Self::Ssh,
         Self::Ftp,
@@ -141,11 +155,13 @@ impl ProbeKind {
         Self::Smtp,
         Self::Pop3,
         Self::Imap,
-        // Wave 4 (Native): directory, broker, DNS, VNC, and industrial protocols.
+        // Wave 4 (Native): directory, broker, DNS, VNC, Rsync, and industrial protocols.
+        Self::Mqtt,
         Self::Dns,
         Self::Ldap,
         Self::Amqp,
         Self::Vnc,
+        Self::Rsync,
         Self::Enip,
         Self::S7,
         Self::Opcua,
@@ -211,6 +227,10 @@ impl ProbeKind {
             Self::Nats => "nats",
             Self::Socks5 => "socks5",
             Self::Rtsp => "rtsp",
+            Self::Kafka => "kafka",
+            Self::Cassandra => "cassandra",
+            Self::ClickhouseNative => "clickhouse_native",
+            Self::Rsync => "rsync",
         }
     }
 
@@ -266,6 +286,10 @@ impl ProbeKind {
             Self::Nats => 4222,
             Self::Socks5 => 1080,
             Self::Rtsp => 554,
+            Self::Kafka => 9092,
+            Self::Cassandra => 9042,
+            Self::ClickhouseNative => 9000,
+            Self::Rsync => 873,
         }
     }
 
@@ -303,6 +327,10 @@ impl ProbeKind {
                 | Self::Nats
                 | Self::Socks5
                 | Self::Rtsp
+                | Self::Kafka
+                | Self::Cassandra
+                | Self::ClickhouseNative
+                | Self::Rsync
         )
     }
 
@@ -324,7 +352,7 @@ impl ProbeKind {
     }
 
     fn is_pure_server_first(self) -> bool {
-        matches!(self, Self::Vnc | Self::Nats)
+        matches!(self, Self::Vnc | Self::Nats | Self::Rsync)
     }
 
     fn engine(self) -> ProbeEngine {
@@ -834,6 +862,10 @@ fn primary_probe(port: u16) -> ProbeKind {
         4222 => ProbeKind::Nats,
         1080 => ProbeKind::Socks5,
         554 | 8554 => ProbeKind::Rtsp,
+        9092 => ProbeKind::Kafka,
+        9042 => ProbeKind::Cassandra,
+        9000 => ProbeKind::ClickhouseNative,
+        873 => ProbeKind::Rsync,
         _ => ProbeKind::Banner,
     }
 }
@@ -1143,10 +1175,11 @@ mod tests {
             strategy: ServiceDetectionStrategy::Standard,
             ..Default::default()
         };
-        let attempts = initial_attempts(&[port(22), port(9000)], &config);
-        assert_eq!(attempts.len(), 2);
+        let attempts = initial_attempts(&[port(22), port(9000), port(19000)], &config);
+        assert_eq!(attempts.len(), 3);
         assert_eq!(attempts[0].probe, ProbeKind::Ssh);
-        assert_eq!(attempts[1].probe, ProbeKind::Banner);
+        assert_eq!(attempts[1].probe, ProbeKind::ClickhouseNative);
+        assert_eq!(attempts[2].probe, ProbeKind::Banner);
     }
 
     #[test]
@@ -1221,9 +1254,9 @@ mod tests {
             max_probes_per_endpoint: 1,
             ..ServiceDetectionConfig::default()
         };
-        let initial = initial_attempts(&[port(9000)], &config);
+        let initial = initial_attempts(&[port(19000)], &config);
         assert_eq!(initial.len(), 4);
-        let fallback = fallback_attempts(&[port(9000)], &initial, &[], &config);
+        let fallback = fallback_attempts(&[port(19000)], &initial, &[], &config);
         assert_eq!(fallback.len(), FALLBACK_WAVE_SIZE);
         assert!(fallback.iter().all(|attempt| !initial.contains(attempt)));
         assert_eq!(
@@ -1240,7 +1273,7 @@ mod tests {
         );
         let mut attempted = initial;
         attempted.extend(fallback);
-        let second_wave = fallback_attempts(&[port(9000)], &attempted, &[], &config);
+        let second_wave = fallback_attempts(&[port(19000)], &attempted, &[], &config);
         assert_eq!(second_wave.len(), FALLBACK_WAVE_SIZE);
         assert!(second_wave.iter().all(|a| a.probe.is_native()));
         assert!(second_wave.iter().all(|a| !attempted.contains(a)));
@@ -1778,12 +1811,16 @@ mod tests {
             attempted.extend(next);
         }
         assert!(
-            waves <= 5,
-            "plaintext fallback should finish in <= 5 waves, got {waves}"
+            waves <= 6,
+            "plaintext fallback should finish in <= 6 waves, got {waves}"
         );
         assert!(all_fallback.iter().all(|p| !p.is_implicit_tls()));
         assert!(!all_fallback.contains(&ProbeKind::Vnc));
         assert!(!all_fallback.contains(&ProbeKind::Nats));
+        assert!(!all_fallback.contains(&ProbeKind::Rsync));
+        assert!(all_fallback.contains(&ProbeKind::Kafka));
+        assert!(all_fallback.contains(&ProbeKind::Cassandra));
+        assert!(all_fallback.contains(&ProbeKind::ClickhouseNative));
         assert!(all_fallback.contains(&ProbeKind::Redis));
         assert!(all_fallback.contains(&ProbeKind::Modbus));
     }
