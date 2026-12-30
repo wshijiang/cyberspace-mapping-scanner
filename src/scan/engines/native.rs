@@ -126,7 +126,12 @@ async fn handshake(
         | ProbeKind::Kafka
         | ProbeKind::Cassandra
         | ProbeKind::ClickhouseNative
-        | ProbeKind::Rsync => {
+        | ProbeKind::Rsync
+        | ProbeKind::Zookeeper
+        | ProbeKind::OracleTns
+        | ProbeKind::Kerberos
+        | ProbeKind::Pptp
+        | ProbeKind::Iec104 => {
             super::tcp_inventory::handshake(&mut stream, attempt.probe, config.max_result_bytes)
                 .await
                 .map(|result| (None, result))

@@ -29,6 +29,11 @@ pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ProbeKind::Cassandra => cassandra(stream, limit).await,
         ProbeKind::ClickhouseNative => clickhouse_native(stream, limit).await,
         ProbeKind::Rsync => rsync(stream, limit).await,
+        ProbeKind::Zookeeper => zookeeper(stream, limit).await,
+        ProbeKind::OracleTns => oracle_tns(stream, limit).await,
+        ProbeKind::Kerberos => kerberos(stream, limit).await,
+        ProbeKind::Pptp => pptp(stream, limit).await,
+        ProbeKind::Iec104 => iec104(stream, limit).await,
         _ => Err(invalid()),
     }
 }
@@ -787,6 +792,430 @@ async fn rsync<S: AsyncRead + AsyncWrite + Unpin>(
     }))
 }
 
+async fn zookeeper<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    _limit: usize,
+) -> io::Result<Value> {
+    // ZooKeeper Jute ConnectRequest (45-byte payload, readOnly=1). Immediately closes after ConnectResponse.
+    let mut request = Vec::with_capacity(49);
+    request.extend_from_slice(&45u32.to_be_bytes()); // frame length
+    request.extend_from_slice(&0i32.to_be_bytes()); // protocolVersion = 0
+    request.extend_from_slice(&0i64.to_be_bytes()); // lastZxidSeen = 0
+    request.extend_from_slice(&1000i32.to_be_bytes()); // timeOut = 1000ms
+    request.extend_from_slice(&0i64.to_be_bytes()); // sessionId = 0
+    request.extend_from_slice(&16i32.to_be_bytes()); // passwd len = 16
+    request.extend_from_slice(&[0u8; 16]); // passwd
+    request.push(1); // readOnly = true
+    stream.write_all(&request).await?;
+
+    // ConnectResponse is strictly 36 bytes (classic) or 37 bytes (with trailing readOnly bool).
+    let size = stream.read_u32().await? as usize;
+    if !(36..=37).contains(&size) {
+        return Err(invalid());
+    }
+    let mut body = vec![0u8; size];
+    stream.read_exact(&mut body).await?;
+    let protocol_version = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    let timeout_ms = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    let session_id = i64::from_be_bytes([
+        body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+    ]);
+    let passwd_len = i32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+    if protocol_version != 0
+        || !(0..=600_000).contains(&timeout_ms)
+        || passwd_len != 16
+        || (timeout_ms > 0 && session_id == 0)
+    {
+        return Err(invalid());
+    }
+    let read_only = if size == 37 {
+        match body[36] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        }
+    } else {
+        false
+    };
+    Ok(json!({
+        "confirmation": "connect_response",
+        "protocol_version": protocol_version,
+        "negotiated_timeout_ms": timeout_ms,
+        "read_only": read_only
+    }))
+}
+
+async fn oracle_tns<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    // Minimal Oracle TNS Connect packet (type 1) targeting a non-existent service name.
+    let connect_data = b"(DESCRIPTION=(CONNECT_DATA=(CID=(PROGRAM=nm))(SERVICE_NAME=invalid)))";
+    let header_len = 58u16;
+    let total_len = header_len + connect_data.len() as u16;
+    let mut request = Vec::with_capacity(usize::from(total_len));
+    request.extend_from_slice(&total_len.to_be_bytes()); // packet length
+    request.extend_from_slice(&0u16.to_be_bytes()); // packet checksum
+    request.push(1); // type = Connect
+    request.push(0); // reserved
+    request.extend_from_slice(&0u16.to_be_bytes()); // header checksum
+    request.extend_from_slice(&0x0136u16.to_be_bytes()); // TNS version 3.10+
+    request.extend_from_slice(&0x012cu16.to_be_bytes()); // version compat 3.00
+    request.extend_from_slice(&0u16.to_be_bytes()); // service options
+    request.extend_from_slice(&0x0800u16.to_be_bytes()); // SDU
+    request.extend_from_slice(&0x7fffu16.to_be_bytes()); // TDU
+    request.extend_from_slice(&0x4f98u16.to_be_bytes()); // NT protocol characteristics
+    request.extend_from_slice(&0u16.to_be_bytes()); // line turnaround
+    request.extend_from_slice(&1u16.to_be_bytes()); // value of 1
+    request.extend_from_slice(&(connect_data.len() as u16).to_be_bytes());
+    request.extend_from_slice(&header_len.to_be_bytes()); // connect data offset
+    request.extend_from_slice(&0x0000_0800u32.to_be_bytes()); // max recv connect data
+    request.extend_from_slice(&[0x41, 0x41]); // connect flags 0/1
+    request.extend_from_slice(&[0u8; 24]); // trace & connection ID fields
+    request.extend_from_slice(connect_data);
+    stream.write_all(&request).await?;
+
+    let mut header = [0u8; 8];
+    stream.read_exact(&mut header).await?;
+    let pkt_len = usize::from(u16::from_be_bytes([header[0], header[1]]));
+    let pkt_cksum = u16::from_be_bytes([header[2], header[3]]);
+    let pkt_type = header[4];
+    let reserved = header[5];
+    let hdr_cksum = u16::from_be_bytes([header[6], header[7]]);
+    if pkt_cksum != 0
+        || reserved != 0
+        || hdr_cksum != 0
+        || !(10..=limit).contains(&pkt_len)
+        || !matches!(pkt_type, 2 | 4 | 5)
+    {
+        return Err(invalid());
+    }
+    let mut payload = vec![0u8; pkt_len - 8];
+    stream.read_exact(&mut payload).await?;
+    match pkt_type {
+        // Accept (2)
+        2 => {
+            if payload.len() < 16 {
+                return Err(invalid());
+            }
+            let version = u16::from_be_bytes([payload[0], payload[1]]);
+            let value_of_1 = u16::from_be_bytes([payload[8], payload[9]]);
+            let data_len = usize::from(u16::from_be_bytes([payload[10], payload[11]]));
+            let data_offset = usize::from(u16::from_be_bytes([payload[12], payload[13]]));
+            if !(0x0120..=0x0150).contains(&version)
+                || value_of_1 != 1
+                || data_offset < 24
+                || data_offset.saturating_add(data_len) > pkt_len
+            {
+                return Err(invalid());
+            }
+            Ok(json!({
+                "confirmation": "tns_accept",
+                "packet_type": 2,
+                "tns_version": version
+            }))
+        }
+        // Refuse (4)
+        4 => {
+            if payload.len() < 4 {
+                return Err(invalid());
+            }
+            let data_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+            if 4 + data_len != payload.len() {
+                return Err(invalid());
+            }
+            let mut tns_error: Option<u32> = None;
+            if data_len > 0 {
+                let text = std::str::from_utf8(&payload[4..]).map_err(|_| invalid())?;
+                if !text.contains("(ERR=") && !text.contains("(ERROR_STACK=") {
+                    return Err(invalid());
+                }
+                if let Some(rest) = text.split("(ERR=").nth(1)
+                    && let Some(digits) = rest.split(')').next()
+                {
+                    tns_error = digits.parse::<u32>().ok();
+                }
+            }
+            let mut out = json!({
+                "confirmation": "tns_refuse",
+                "packet_type": 4
+            });
+            if let Some(code) = tns_error {
+                out["tns_error"] = json!(code);
+            }
+            Ok(out)
+        }
+        // Redirect (5)
+        5 => {
+            let data_len = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+            if 2 + data_len != payload.len() || data_len < 10 {
+                return Err(invalid());
+            }
+            let text = std::str::from_utf8(&payload[2..]).map_err(|_| invalid())?;
+            if !text.starts_with("(ADDRESS=") && !text.starts_with("(DESCRIPTION=") {
+                return Err(invalid());
+            }
+            Ok(json!({
+                "confirmation": "tns_redirect",
+                "packet_type": 5
+            }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 4);
+    out.push(tag);
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else if content.len() < 256 {
+        out.push(0x81);
+        out.push(content.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+async fn kerberos<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: usize,
+) -> io::Result<Value> {
+    // RFC 4120 minimal AS-REQ over TCP with random positive 32-bit nonce.
+    let mut nonce = [0u8; 4];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+        .map_err(|_| io::Error::other("platform random source unavailable"))?;
+    nonce[0] = (nonce[0] & 0x3f) | 0x40;
+
+    let mut req_body = Vec::new();
+    // [0] kdc-options: 32 zero bits
+    req_body.extend_from_slice(&der_wrap(0xa0, &der_wrap(0x03, &[0, 0, 0, 0, 0])));
+    // [1] cname: PrincipalName { name-type=1 (NT-PRINCIPAL), name-string=["nm"] }
+    let mut cname_seq = Vec::new();
+    cname_seq.extend_from_slice(&der_wrap(0xa0, &der_wrap(0x02, &[1])));
+    cname_seq.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x30, &der_wrap(0x1b, b"nm"))));
+    req_body.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x30, &cname_seq)));
+    // [2] realm: "INVALID"
+    req_body.extend_from_slice(&der_wrap(0xa2, &der_wrap(0x1b, b"INVALID")));
+    // [3] sname: PrincipalName { name-type=2 (NT-SRV-INST), name-string=["krbtgt","INVALID"] }
+    let mut sname_strings = Vec::new();
+    sname_strings.extend_from_slice(&der_wrap(0x1b, b"krbtgt"));
+    sname_strings.extend_from_slice(&der_wrap(0x1b, b"INVALID"));
+    let mut sname_seq = Vec::new();
+    sname_seq.extend_from_slice(&der_wrap(0xa0, &der_wrap(0x02, &[2])));
+    sname_seq.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x30, &sname_strings)));
+    req_body.extend_from_slice(&der_wrap(0xa3, &der_wrap(0x30, &sname_seq)));
+    // [5] till: GeneralizedTime
+    req_body.extend_from_slice(&der_wrap(0xa5, &der_wrap(0x18, b"20370913024805Z")));
+    // [7] nonce
+    req_body.extend_from_slice(&der_wrap(0xa7, &der_wrap(0x02, &nonce)));
+    // [8] etype: [18, 17]
+    let mut etypes = Vec::new();
+    etypes.extend_from_slice(&der_wrap(0x02, &[18]));
+    etypes.extend_from_slice(&der_wrap(0x02, &[17]));
+    req_body.extend_from_slice(&der_wrap(0xa8, &der_wrap(0x30, &etypes)));
+
+    let mut kdc_req = Vec::new();
+    kdc_req.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x02, &[5]))); // pvno = 5
+    kdc_req.extend_from_slice(&der_wrap(0xa2, &der_wrap(0x02, &[10]))); // msg-type = AS-REQ (10)
+    kdc_req.extend_from_slice(&der_wrap(0xa4, &der_wrap(0x30, &req_body)));
+    let as_req = der_wrap(0x6a, &der_wrap(0x30, &kdc_req));
+
+    let mut framed = Vec::with_capacity(4 + as_req.len());
+    framed.extend_from_slice(&(as_req.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&as_req);
+    stream.write_all(&framed).await?;
+
+    let raw_len = stream.read_u32().await?;
+    if raw_len & 0x8000_0000 != 0 {
+        return Err(invalid());
+    }
+    let size = raw_len as usize;
+    if !(16..=limit).contains(&size) {
+        return Err(invalid());
+    }
+    let mut frame = vec![0u8; size];
+    stream.read_exact(&mut frame).await?;
+    parse_krb_error(&frame).ok_or_else(invalid)
+}
+
+fn parse_krb_error(mut raw: &[u8]) -> Option<Value> {
+    // [APPLICATION 30] (0x7e) -> SEQUENCE (0x30)
+    let mut app = ber_value(&mut raw, 0x7e)?;
+    if !raw.is_empty() {
+        return None;
+    }
+    let mut seq = ber_value(&mut app, 0x30)?;
+    if !app.is_empty() {
+        return None;
+    }
+    let mut pvno = ber_value(&mut seq, 0xa0)?;
+    if ber_value(&mut pvno, 0x02)? != [5] || !pvno.is_empty() {
+        return None;
+    }
+    let mut msg_type = ber_value(&mut seq, 0xa1)?;
+    if ber_value(&mut msg_type, 0x02)? != [30] || !msg_type.is_empty() {
+        return None;
+    }
+    // Optional [2] ctime, [3] cusec
+    if seq.first() == Some(&0xa2) {
+        let mut ctime = ber_value(&mut seq, 0xa2)?;
+        ber_value(&mut ctime, 0x18)?;
+        if !ctime.is_empty() {
+            return None;
+        }
+    }
+    if seq.first() == Some(&0xa3) {
+        let mut cusec = ber_value(&mut seq, 0xa3)?;
+        ber_value(&mut cusec, 0x02)?;
+        if !cusec.is_empty() {
+            return None;
+        }
+    }
+    // Required [4] stime (GeneralizedTime YYYYMMDDHHMMSSZ), [5] susec, [6] error-code
+    let mut stime = ber_value(&mut seq, 0xa4)?;
+    let stime_bytes = ber_value(&mut stime, 0x18)?;
+    if !stime.is_empty()
+        || stime_bytes.len() != 15
+        || !stime_bytes[..14].iter().all(u8::is_ascii_digit)
+        || stime_bytes[14] != b'Z'
+    {
+        return None;
+    }
+    let mut susec = ber_value(&mut seq, 0xa5)?;
+    ber_value(&mut susec, 0x02)?;
+    if !susec.is_empty() {
+        return None;
+    }
+    let mut err_field = ber_value(&mut seq, 0xa6)?;
+    let [error_code @ 0..=127] = *ber_value(&mut err_field, 0x02)? else {
+        return None;
+    };
+    if !err_field.is_empty() {
+        return None;
+    }
+    // Optional [7] crealm, [8] cname
+    if seq.first() == Some(&0xa7) {
+        let mut crealm = ber_value(&mut seq, 0xa7)?;
+        ber_value(&mut crealm, 0x1b)?;
+        if !crealm.is_empty() {
+            return None;
+        }
+    }
+    if seq.first() == Some(&0xa8) {
+        let mut cname = ber_value(&mut seq, 0xa8)?;
+        ber_value(&mut cname, 0x30)?;
+        if !cname.is_empty() {
+            return None;
+        }
+    }
+    // Required [9] realm, [10] sname (validated, never retained)
+    let mut realm = ber_value(&mut seq, 0xa9)?;
+    ber_value(&mut realm, 0x1b)?;
+    if !realm.is_empty() {
+        return None;
+    }
+    let mut sname = ber_value(&mut seq, 0xaa)?;
+    ber_value(&mut sname, 0x30)?;
+    if !sname.is_empty() {
+        return None;
+    }
+    // Optional [11] e-text, [12] e-data
+    if seq.first() == Some(&0xab) {
+        let mut etext = ber_value(&mut seq, 0xab)?;
+        ber_value(&mut etext, 0x1b)?;
+        if !etext.is_empty() {
+            return None;
+        }
+    }
+    if seq.first() == Some(&0xac) {
+        let mut edata = ber_value(&mut seq, 0xac)?;
+        ber_value(&mut edata, 0x04)?;
+        if !edata.is_empty() {
+            return None;
+        }
+    }
+    if !seq.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "confirmation": "krb_error",
+        "protocol_version": 5,
+        "error_code": error_code
+    }))
+}
+
+async fn pptp<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    _limit: usize,
+) -> io::Result<Value> {
+    // RFC 2637 Start-Control-Connection-Request (exact 156 bytes).
+    let mut request = [0u8; 156];
+    request[0..2].copy_from_slice(&156u16.to_be_bytes());
+    request[2..4].copy_from_slice(&1u16.to_be_bytes()); // Control Message
+    request[4..8].copy_from_slice(&0x1a2b_3c4du32.to_be_bytes()); // Magic Cookie
+    request[8..10].copy_from_slice(&1u16.to_be_bytes()); // Start-Control-Connection-Request
+    request[12..14].copy_from_slice(&0x0100u16.to_be_bytes()); // Protocol Version 1.0
+    request[16..20].copy_from_slice(&3u32.to_be_bytes()); // Framing Capabilities
+    request[20..24].copy_from_slice(&3u32.to_be_bytes()); // Bearer Capabilities
+    request[26..28].copy_from_slice(&1u16.to_be_bytes()); // Firmware Revision
+    request[28..30].copy_from_slice(b"nm"); // Host Name
+    stream.write_all(&request).await?;
+
+    let mut reply = [0u8; 156];
+    stream.read_exact(&mut reply).await?;
+    let length = u16::from_be_bytes([reply[0], reply[1]]);
+    let msg_type = u16::from_be_bytes([reply[2], reply[3]]);
+    let cookie = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
+    let ctrl_type = u16::from_be_bytes([reply[8], reply[9]]);
+    let reserved0 = u16::from_be_bytes([reply[10], reply[11]]);
+    let major = reply[12];
+    let minor = reply[13];
+    let result_code = reply[14];
+    let error_code = reply[15];
+    if length != 156
+        || msg_type != 1
+        || cookie != 0x1a2b_3c4d
+        || ctrl_type != 2
+        || reserved0 != 0
+        || major == 0
+        || !(1..=5).contains(&result_code)
+        || error_code > 6
+    {
+        return Err(invalid());
+    }
+    Ok(json!({
+        "confirmation": "start_control_connection_reply",
+        "protocol_version": format!("{major}.{minor}"),
+        "result_code": result_code
+    }))
+}
+
+async fn iec104<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    _limit: usize,
+) -> io::Result<Value> {
+    // IEC 60870-5-104 U-format TESTFR act -> TESTFR con, verified twice on one TCP stream
+    // to rule out both echo responders (which echo 0x43 instead of 0x83) and static banners.
+    const TESTFR_ACT: [u8; 6] = [0x68, 0x04, 0x43, 0x00, 0x00, 0x00];
+    const TESTFR_CON: [u8; 6] = [0x68, 0x04, 0x83, 0x00, 0x00, 0x00];
+    for _ in 0..2 {
+        stream.write_all(&TESTFR_ACT).await?;
+        let mut reply = [0u8; 6];
+        stream.read_exact(&mut reply).await?;
+        if reply != TESTFR_CON {
+            return Err(invalid());
+        }
+    }
+    Ok(json!({
+        "confirmation": "testfr_con",
+        "protocol": "iec104"
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1592,207 @@ mod tests {
             match expected {
                 Some(ver) => assert_eq!(result.unwrap()["protocol_version"], ver),
                 None => assert!(result.is_err()),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn zookeeper_validates_connect_response_and_rejects_echo() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&37u32.to_be_bytes());
+        valid.extend_from_slice(&0i32.to_be_bytes());
+        valid.extend_from_slice(&4000i32.to_be_bytes());
+        valid.extend_from_slice(&0x0102_0304_0506_0708i64.to_be_bytes());
+        valid.extend_from_slice(&16i32.to_be_bytes());
+        valid.extend_from_slice(&[0xaa; 16]);
+        valid.push(1);
+
+        let mut bad_passwd_len = valid.clone();
+        bad_passwd_len[20..24].copy_from_slice(&8i32.to_be_bytes());
+
+        for (reply, expected_ok) in [
+            (Some(valid), true),
+            (Some(bad_passwd_len), false),
+            (None, false),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(256);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 49];
+                server.read_exact(&mut req).await.unwrap();
+                match reply {
+                    Some(bytes) => server.write_all(&bytes).await.unwrap(),
+                    // Echo back request (45-byte frame) — must be rejected.
+                    None => server.write_all(&req).await.unwrap(),
+                }
+            });
+            let result = handshake(&mut client, ProbeKind::Zookeeper, 8192).await;
+            if expected_ok {
+                let value = result.unwrap();
+                assert_eq!(value["confirmation"], "connect_response");
+                assert_eq!(value["negotiated_timeout_ms"], 4000);
+                assert_eq!(value["read_only"], true);
+            } else {
+                assert!(result.is_err());
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn oracle_tns_accepts_refuse_and_rejects_echo_or_garbage() {
+        let desc = b"(DESCRIPTION=(ERR=12514)(VSNNUM=318767104)(ERROR_STACK=(ERROR=(CODE=12514))))";
+        let mut refuse = Vec::new();
+        let pkt_len = (12 + desc.len()) as u16;
+        refuse.extend_from_slice(&pkt_len.to_be_bytes());
+        refuse.extend_from_slice(&0u16.to_be_bytes());
+        refuse.push(4); // Refuse
+        refuse.push(0);
+        refuse.extend_from_slice(&0u16.to_be_bytes());
+        refuse.extend_from_slice(&[0x22, 0x00]);
+        refuse.extend_from_slice(&(desc.len() as u16).to_be_bytes());
+        refuse.extend_from_slice(desc);
+
+        for (reply, expected_err) in [
+            (Some(refuse), Some(12514)),
+            (None, None),
+            (Some(b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()), None),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 256];
+                let n = server.read(&mut req).await.unwrap();
+                assert!(n >= 58 && req[4] == 1);
+                match reply {
+                    Some(bytes) => server.write_all(&bytes).await.unwrap(),
+                    None => server.write_all(&req[..n]).await.unwrap(),
+                }
+            });
+            let result = handshake(&mut client, ProbeKind::OracleTns, 8192).await;
+            match expected_err {
+                Some(code) => {
+                    let value = result.unwrap();
+                    assert_eq!(value["confirmation"], "tns_refuse");
+                    assert_eq!(value["tns_error"], code);
+                }
+                None => assert!(result.is_err()),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn kerberos_parses_krb_error_and_rejects_echo() {
+        let mut sname_seq = Vec::new();
+        sname_seq.extend_from_slice(&der_wrap(0xa0, &der_wrap(0x02, &[2])));
+        sname_seq.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x30, &der_wrap(0x1b, b"krbtgt"))));
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&der_wrap(0xa0, &der_wrap(0x02, &[5])));
+        seq.extend_from_slice(&der_wrap(0xa1, &der_wrap(0x02, &[30])));
+        seq.extend_from_slice(&der_wrap(0xa4, &der_wrap(0x18, b"20261230150000Z")));
+        seq.extend_from_slice(&der_wrap(0xa5, &der_wrap(0x02, &[0])));
+        seq.extend_from_slice(&der_wrap(0xa6, &der_wrap(0x02, &[68]))); // WRONG_REALM
+        seq.extend_from_slice(&der_wrap(0xa9, &der_wrap(0x1b, b"EXAMPLE.COM")));
+        seq.extend_from_slice(&der_wrap(0xaa, &der_wrap(0x30, &sname_seq)));
+        let krb_err = der_wrap(0x7e, &der_wrap(0x30, &seq));
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(krb_err.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&krb_err);
+
+        for (reply, expected_code) in [(Some(framed), Some(68)), (None, None)] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let len = server.read_u32().await.unwrap() as usize;
+                let mut req = vec![0u8; len];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], 0x6a);
+                match reply {
+                    Some(bytes) => server.write_all(&bytes).await.unwrap(),
+                    None => {
+                        server.write_all(&(len as u32).to_be_bytes()).await.unwrap();
+                        server.write_all(&req).await.unwrap();
+                    }
+                }
+            });
+            let result = handshake(&mut client, ProbeKind::Kerberos, 8192).await;
+            match expected_code {
+                Some(code) => {
+                    let value = result.unwrap();
+                    assert_eq!(value["protocol_version"], 5);
+                    assert_eq!(value["error_code"], code);
+                }
+                None => assert!(result.is_err()),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pptp_validates_control_reply_and_rejects_echo() {
+        let mut reply = [0u8; 156];
+        reply[0..2].copy_from_slice(&156u16.to_be_bytes());
+        reply[2..4].copy_from_slice(&1u16.to_be_bytes());
+        reply[4..8].copy_from_slice(&0x1a2b_3c4du32.to_be_bytes());
+        reply[8..10].copy_from_slice(&2u16.to_be_bytes()); // Reply
+        reply[12..14].copy_from_slice(&0x0100u16.to_be_bytes());
+        reply[14] = 1; // Success
+
+        for (resp, expected_ok) in [(Some(reply), true), (None, false)] {
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 156];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req[4..8], &0x1a2b_3c4du32.to_be_bytes());
+                match resp {
+                    Some(bytes) => server.write_all(&bytes).await.unwrap(),
+                    None => server.write_all(&req).await.unwrap(),
+                }
+            });
+            let result = handshake(&mut client, ProbeKind::Pptp, 8192).await;
+            if expected_ok {
+                let value = result.unwrap();
+                assert_eq!(value["protocol_version"], "1.0");
+                assert_eq!(value["result_code"], 1);
+            } else {
+                assert!(result.is_err());
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn iec104_requires_two_testfr_confirmations_and_rejects_echo() {
+        for mode in ["valid", "echo", "single_only"] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let peer = tokio::spawn(async move {
+                let mut req = [0u8; 6];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req, [0x68, 0x04, 0x43, 0x00, 0x00, 0x00]);
+                match mode {
+                    "valid" => {
+                        server
+                            .write_all(&[0x68, 0x04, 0x83, 0x00, 0x00, 0x00])
+                            .await
+                            .unwrap();
+                        server.read_exact(&mut req).await.unwrap();
+                        server
+                            .write_all(&[0x68, 0x04, 0x83, 0x00, 0x00, 0x00])
+                            .await
+                            .unwrap();
+                    }
+                    "echo" => server.write_all(&req).await.unwrap(),
+                    "single_only" => server
+                        .write_all(&[0x68, 0x04, 0x83, 0x00, 0x00, 0x00])
+                        .await
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+            });
+            let result = handshake(&mut client, ProbeKind::Iec104, 8192).await;
+            if mode == "valid" {
+                assert_eq!(result.unwrap()["confirmation"], "testfr_con");
+            } else {
+                assert!(result.is_err(), "mode {mode} should be rejected");
             }
             peer.await.unwrap();
         }

@@ -50,6 +50,11 @@ pub(crate) enum ProbeKind {
     Cassandra,
     ClickhouseNative,
     Rsync,
+    Zookeeper,
+    OracleTns,
+    Kerberos,
+    Pptp,
+    Iec104,
 }
 
 pub(crate) const FALLBACK_WAVE_SIZE: usize = 7;
@@ -64,7 +69,7 @@ enum ProbeEngine {
 impl ProbeKind {
     pub(crate) const AUTOMATIC_PROBE_COUNT: usize = Self::ALL.len();
 
-    pub(crate) const INVENTORY_ONLY: [Self; 14] = [
+    pub(crate) const INVENTORY_ONLY: [Self; 19] = [
         Self::Ldap,
         Self::Ldaps,
         Self::Amqp,
@@ -79,9 +84,14 @@ impl ProbeKind {
         Self::Cassandra,
         Self::ClickhouseNative,
         Self::Rsync,
+        Self::Zookeeper,
+        Self::OracleTns,
+        Self::Kerberos,
+        Self::Pptp,
+        Self::Iec104,
     ];
 
-    pub(crate) const ALL: [Self; 45] = [
+    pub(crate) const ALL: [Self; 50] = [
         Self::Modbus,
         Self::Enip,
         Self::S7,
@@ -127,9 +137,14 @@ impl ProbeKind {
         Self::Cassandra,
         Self::ClickhouseNative,
         Self::Rsync,
+        Self::Zookeeper,
+        Self::OracleTns,
+        Self::Kerberos,
+        Self::Pptp,
+        Self::Iec104,
     ];
 
-    const ADAPTIVE_FALLBACK: [Self; 32] = [
+    const ADAPTIVE_FALLBACK: [Self; 37] = [
         // Wave 1 (External/zgrab2): high-hit-rate databases, caches, remote binary protocols.
         Self::Redis,
         Self::Mysql,
@@ -140,11 +155,13 @@ impl ProbeKind {
         Self::Memcached,
         // Wave 2 (Native): high-hit-rate DB/RPC/broker/proxy protocols.
         Self::Mssql,
+        Self::OracleTns,
         Self::Rpcbind,
         Self::ElasticsearchTransport,
         Self::Kafka,
         Self::Cassandra,
         Self::ClickhouseNative,
+        Self::Zookeeper,
         Self::Nats,
         Self::Socks5,
         Self::Rtsp,
@@ -155,16 +172,19 @@ impl ProbeKind {
         Self::Smtp,
         Self::Pop3,
         Self::Imap,
-        // Wave 4 (Native): directory, broker, DNS, VNC, Rsync, and industrial protocols.
+        // Wave 4 (Native): directory, VPN, broker, DNS, VNC, Rsync, and industrial protocols.
         Self::Mqtt,
         Self::Dns,
         Self::Ldap,
+        Self::Kerberos,
+        Self::Pptp,
         Self::Amqp,
         Self::Vnc,
         Self::Rsync,
         Self::Enip,
         Self::S7,
         Self::Opcua,
+        Self::Iec104,
         // Wave 5 (Modbus): isolated paced process.
         Self::Modbus,
     ];
@@ -231,6 +251,11 @@ impl ProbeKind {
             Self::Cassandra => "cassandra",
             Self::ClickhouseNative => "clickhouse_native",
             Self::Rsync => "rsync",
+            Self::Zookeeper => "zookeeper",
+            Self::OracleTns => "oracle_tns",
+            Self::Kerberos => "kerberos",
+            Self::Pptp => "pptp",
+            Self::Iec104 => "iec104",
         }
     }
 
@@ -290,6 +315,11 @@ impl ProbeKind {
             Self::Cassandra => 9042,
             Self::ClickhouseNative => 9000,
             Self::Rsync => 873,
+            Self::Zookeeper => 2181,
+            Self::OracleTns => 1521,
+            Self::Kerberos => 88,
+            Self::Pptp => 1723,
+            Self::Iec104 => 2404,
         }
     }
 
@@ -331,6 +361,11 @@ impl ProbeKind {
                 | Self::Cassandra
                 | Self::ClickhouseNative
                 | Self::Rsync
+                | Self::Zookeeper
+                | Self::OracleTns
+                | Self::Kerberos
+                | Self::Pptp
+                | Self::Iec104
         )
     }
 
@@ -866,6 +901,11 @@ fn primary_probe(port: u16) -> ProbeKind {
         9042 => ProbeKind::Cassandra,
         9000 => ProbeKind::ClickhouseNative,
         873 => ProbeKind::Rsync,
+        2181 => ProbeKind::Zookeeper,
+        1521 => ProbeKind::OracleTns,
+        88 => ProbeKind::Kerberos,
+        1723 => ProbeKind::Pptp,
+        2404 => ProbeKind::Iec104,
         _ => ProbeKind::Banner,
     }
 }
@@ -1821,6 +1861,11 @@ mod tests {
         assert!(all_fallback.contains(&ProbeKind::Kafka));
         assert!(all_fallback.contains(&ProbeKind::Cassandra));
         assert!(all_fallback.contains(&ProbeKind::ClickhouseNative));
+        assert!(all_fallback.contains(&ProbeKind::Zookeeper));
+        assert!(all_fallback.contains(&ProbeKind::OracleTns));
+        assert!(all_fallback.contains(&ProbeKind::Kerberos));
+        assert!(all_fallback.contains(&ProbeKind::Pptp));
+        assert!(all_fallback.contains(&ProbeKind::Iec104));
         assert!(all_fallback.contains(&ProbeKind::Redis));
         assert!(all_fallback.contains(&ProbeKind::Modbus));
     }
