@@ -476,7 +476,7 @@ async fn kafka<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(invalid());
     }
     let mut saw_api_versions = false;
-    for chunk in entries.chunks_exact(6) {
+    for chunk in entries.as_chunks::<6>().0 {
         let key = i16::from_be_bytes([chunk[0], chunk[1]]);
         let min_v = i16::from_be_bytes([chunk[2], chunk[3]]);
         let max_v = i16::from_be_bytes([chunk[4], chunk[5]]);
