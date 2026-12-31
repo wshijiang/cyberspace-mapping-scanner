@@ -756,8 +756,16 @@ pub(crate) async fn enrich_block_with_domains(
     {
         return 0;
     }
-    let deadline =
-        deadline.min(Instant::now() + Duration::from_secs(config.c2_probe.max_stage_seconds));
+    let deadline = if config.c2_probe.max_stage_seconds == 0 {
+        deadline
+    } else {
+        deadline.min(Instant::now() + Duration::from_secs(config.c2_probe.max_stage_seconds))
+    };
+    let concurrency_limit = if config.c2_probe.concurrency == 0 {
+        usize::MAX
+    } else {
+        config.c2_probe.concurrency
+    };
     let mut seen = HashSet::new();
     let mut pending = VecDeque::new();
     for (index, service) in block.iter().enumerate() {
@@ -788,7 +796,7 @@ pub(crate) async fn enrich_block_with_domains(
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
             break;
         }
-        while tasks.len() < config.c2_probe.concurrency && !pending.is_empty() {
+        while tasks.len() < concurrency_limit && !pending.is_empty() {
             if added
                 .saturating_add(reserved)
                 .saturating_add(MAX_EVIDENCE_BYTES)
@@ -921,7 +929,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_by_default_and_per_task_override_controls_execution() {
+    async fn enabled_by_default_with_unlimited_bounds_and_per_task_opt_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut block = vec![ServiceObservation {
@@ -939,9 +947,16 @@ mod tests {
             ),
         }];
         let default_cfg = ServiceDetectionConfig::default();
+        assert!(default_cfg.c2_probe.enabled);
+        assert_eq!(default_cfg.c2_probe.concurrency, 0);
+        assert_eq!(default_cfg.c2_probe.max_stage_seconds, 0);
+
+        // Explicit per-task opt-out prevents connecting even when default enabled.
+        let mut opt_out_cfg = default_cfg.clone();
+        opt_out_cfg.probe_options.c2_active_probe = Some(false);
         assert_eq!(
             enrich_block(
-                &default_cfg,
+                &opt_out_cfg,
                 &mut block,
                 Instant::now() + Duration::from_secs(2),
                 &AtomicBool::new(false),
@@ -957,7 +972,7 @@ mod tests {
                 .is_err()
         );
 
-        // Enabling via per-task option triggers cobalt_strike_http_404 read-only probe.
+        // Default config (enabled=true, concurrency=0, max_stage_seconds=0) triggers read-only probe.
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req = [0u8; 256];
@@ -973,11 +988,12 @@ mod tests {
             .await
             .unwrap();
         });
-        let mut per_task_cfg = ServiceDetectionConfig::default();
-        per_task_cfg.probe_options.c2_active_probe = Some(true);
-        per_task_cfg.server_rate_limit = 1000;
+        let run_cfg = ServiceDetectionConfig {
+            server_rate_limit: 1000,
+            ..Default::default()
+        };
         let bytes = enrich_block(
-            &per_task_cfg,
+            &run_cfg,
             &mut block,
             Instant::now() + Duration::from_secs(3),
             &AtomicBool::new(false),

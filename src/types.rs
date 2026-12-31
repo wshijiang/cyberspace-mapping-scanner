@@ -649,10 +649,10 @@ pub(crate) struct C2ProbeConfig {
 impl Default for C2ProbeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            concurrency: 2,
+            enabled: true,
+            concurrency: 0,
             probe_timeout_seconds: 3,
-            max_stage_seconds: 30,
+            max_stage_seconds: 0,
             probes: Vec::new(),
         }
     }
@@ -660,11 +660,11 @@ impl Default for C2ProbeConfig {
 
 impl C2ProbeConfig {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !(1..=8).contains(&self.concurrency)
+        if self.concurrency > 1024
             || !(1..=15).contains(&self.probe_timeout_seconds)
-            || !(1..=600).contains(&self.max_stage_seconds)
+            || self.max_stage_seconds > 86_400
         {
-            return Err("c2_probe bounds: concurrency 1..8, probe_timeout_seconds 1..15, max_stage_seconds 1..600".into());
+            return Err("c2_probe bounds: concurrency 0..=1024 (0=unlimited), probe_timeout_seconds 1..=15, max_stage_seconds 0..=86400 (0=unlimited)".into());
         }
         if self.probes.len() > 16
             || self
