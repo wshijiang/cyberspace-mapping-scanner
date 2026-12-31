@@ -1284,7 +1284,7 @@ fn parse_zgrab_line(
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let (status, detail) =
+        let (status, mut detail) =
             if module == "modbus" && matches!(upstream_status, "success" | "application-error") {
                 let normalized = modbus.and_then(|context| {
                     super::modbus::normalize(
@@ -1305,8 +1305,11 @@ fn parse_zgrab_line(
             } else {
                 (upstream_status, module_data.clone())
             };
+        if module == "banner" && status == "success" {
+            normalize_hex_banner(&mut detail);
+        }
         let banner = (status == "success")
-            .then(|| extract_banner(module_data))
+            .then(|| extract_banner(&detail))
             .flatten();
         results.push(ProbeEvidence {
             ip: ip.to_owned(),
@@ -1319,6 +1322,32 @@ fn parse_zgrab_line(
         });
     }
     Ok(results)
+}
+
+/// Decodes `zgrab2 banner --hex` output into exact raw `banner_hex` (first 64 bytes)
+/// and `banner_len`, while replacing `result.banner` with a lossy UTF-8 display string.
+/// Falls back to treating `result.banner` as raw UTF-8 when a test stub emits plain text.
+fn normalize_hex_banner(detail: &mut Value) {
+    let Some(result) = detail.get_mut("result").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(raw) = result.get("banner").and_then(Value::as_str) else {
+        return;
+    };
+    if raw.is_empty() || raw.len() % 2 != 0 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let Ok(bytes) = hex::decode(raw) else {
+        return;
+    };
+    let banner_hex = hex::encode(&bytes[..bytes.len().min(64)]);
+    let banner_len = bytes.len();
+    let display = strip_nul(&String::from_utf8_lossy(&bytes));
+    result.insert("banner".into(), json!(display));
+    if !banner_hex.is_empty() {
+        result.insert("banner_hex".into(), json!(banner_hex));
+    }
+    result.insert("banner_len".into(), json!(banner_len));
 }
 
 fn extract_banner(module_data: &Value) -> Option<String> {
@@ -2995,6 +3024,27 @@ done
             hex::encode(b"telnet\0banner")
         );
         assert_eq!(detail["result"]["banner_len"], 13);
+    }
+
+    #[test]
+    fn hex_banner_preserves_non_utf8_bytes_without_replacement_corruption() {
+        // DarkComet v5.1 binary banner: BF 7C AB 46 4E FB (non-UTF-8 bytes >= 0x80).
+        let line = r#"{"ip":"192.0.2.9","data":{"banner":{"status":"success","protocol":"banner","port":1604,"result":{"banner":"bf7cab464efb"}}}}"#;
+        let results = parse_zgrab_line(line, 65_536, None).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].detail["result"]["banner_hex"], "bf7cab464efb");
+        assert_eq!(results[0].detail["result"]["banner_len"], 6);
+        // Binary bytes should also be retained in aggregate() even when classify_banner returns None.
+        let observations =
+            crate::scan::detection::aggregate(&results, &ServiceDetectionConfig::default());
+        assert_eq!(observations.len(), 1);
+        let ev = observations[0].data.as_ref().unwrap()["evidence"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["module"], "banner");
+        assert_eq!(ev[0]["result"]["banner_hex"], "bf7cab464efb");
+        assert_eq!(ev[0]["result"]["banner_len"], 6);
     }
     #[test]
     fn oversized_handshakes_keep_platform_fields_within_budget() {

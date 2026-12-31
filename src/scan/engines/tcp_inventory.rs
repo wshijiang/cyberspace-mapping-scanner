@@ -674,12 +674,30 @@ fn parse_clickhouse_response(raw: &[u8]) -> Option<Value> {
             if !name.starts_with("DB::") && !name.starts_with("Poco::") {
                 return None;
             }
-            // Validate bounded message & stack_trace UTF-8 without retaining sensitive payloads.
+            // Validate bounded message and stack_trace length prefix without requiring
+            // the full stack trace or trailing nested flag, which real ClickHouse
+            // auth exceptions frequently push past the 8 KiB read cap.
             let _message = read_clickhouse_string(&mut cursor, 4096)?;
-            let _stack_trace = read_clickhouse_string(&mut cursor, 8192)?;
-            let (&nested, _) = cursor.split_first()?;
-            if nested > 1 {
+            let stack_trace_len = usize::try_from(read_varuint(&mut cursor)?).ok()?;
+            if stack_trace_len > 256 * 1024 {
                 return None;
+            }
+            if let Some((stack_bytes, tail)) = cursor.split_at_checked(stack_trace_len) {
+                std::str::from_utf8(stack_bytes).ok()?;
+                if let Some((&nested, _)) = tail.split_first()
+                    && nested > 1
+                {
+                    return None;
+                }
+            } else {
+                // Truncated at the read buffer boundary: validate any complete UTF-8 prefix.
+                let prefix = match std::str::from_utf8(cursor) {
+                    Ok(_) => true,
+                    Err(err) => err.error_len().is_none(),
+                };
+                if !prefix {
+                    return None;
+                }
             }
             Some(json!({
                 "confirmation": "server_exception",
@@ -796,13 +814,15 @@ async fn zookeeper<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     _limit: usize,
 ) -> io::Result<Value> {
-    // ZooKeeper Jute ConnectRequest (45-byte payload, readOnly=1). Immediately closes after ConnectResponse.
+    // ZooKeeper Jute ConnectRequest (45-byte payload, readOnly=1) using a non-zero
+    // nonexistent sessionId so real clusters reply with an expired/rejected ConnectResponse
+    // (timeout=0, sessionId=0) without committing a createSession transaction.
     let mut request = Vec::with_capacity(49);
     request.extend_from_slice(&45u32.to_be_bytes()); // frame length
     request.extend_from_slice(&0i32.to_be_bytes()); // protocolVersion = 0
     request.extend_from_slice(&0i64.to_be_bytes()); // lastZxidSeen = 0
     request.extend_from_slice(&1000i32.to_be_bytes()); // timeOut = 1000ms
-    request.extend_from_slice(&0i64.to_be_bytes()); // sessionId = 0
+    request.extend_from_slice(&1i64.to_be_bytes()); // non-zero nonexistent sessionId
     request.extend_from_slice(&16i32.to_be_bytes()); // passwd len = 16
     request.extend_from_slice(&[0u8; 16]); // passwd
     request.push(1); // readOnly = true
@@ -1553,19 +1573,32 @@ mod tests {
         push_clickhouse_string(&mut auth_err, b"");
         auth_err.push(0);
 
+        // Large real-world stack trace (> 8 KiB) truncated at the read limit.
+        let mut long_auth_err = Vec::new();
+        push_varuint(&mut long_auth_err, 2);
+        long_auth_err.extend_from_slice(&516i32.to_le_bytes());
+        push_clickhouse_string(&mut long_auth_err, b"DB::Exception");
+        push_clickhouse_string(&mut long_auth_err, b"Authentication failed");
+        push_varuint(&mut long_auth_err, 12_000);
+        long_auth_err.extend(std::iter::repeat_n(b'a', 12_000));
+        long_auth_err.push(0);
+        long_auth_err.truncate(8192);
+
         for (reply, expected_confirmation) in [
             (hello, Some("server_hello")),
             (auth_err, Some("server_exception")),
+            (long_auth_err, Some("server_exception")),
             (b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), None),
         ] {
-            let (mut client, mut server) = tokio::io::duplex(512);
+            let (mut client, mut server) = tokio::io::duplex(16_384);
             let peer = tokio::spawn(async move {
                 let mut req = [0u8; 64];
                 let n = server.read(&mut req).await.unwrap();
                 assert!(n > 8 && req[0] == 0);
-                server.write_all(&reply).await.unwrap();
+                let _ = server.write_all(&reply).await;
             });
             let result = handshake(&mut client, ProbeKind::ClickhouseNative, 8192).await;
+            drop(client);
             match expected_confirmation {
                 Some(conf) => assert_eq!(result.unwrap()["confirmation"], conf),
                 None => assert!(result.is_err()),
@@ -1620,6 +1653,8 @@ mod tests {
             let peer = tokio::spawn(async move {
                 let mut req = [0u8; 49];
                 server.read_exact(&mut req).await.unwrap();
+                // Must send a non-zero sessionId so ZooKeeper does not commit createSession.
+                assert_ne!(&req[20..28], &[0u8; 8]);
                 match reply {
                     Some(bytes) => server.write_all(&bytes).await.unwrap(),
                     // Echo back request (45-byte frame) — must be rejected.

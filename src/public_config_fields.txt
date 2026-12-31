@@ -44,6 +44,11 @@ scanner.scanner_id
 scanner.scanner_path
 scanner.server_scheme
 scanner.verify_tls
+service_detection.c2_probe.concurrency
+service_detection.c2_probe.enabled
+service_detection.c2_probe.max_stage_seconds
+service_detection.c2_probe.probe_timeout_seconds
+service_detection.c2_probe.probes
 service_detection.confidence_threshold
 service_detection.connect_timeout_seconds
 service_detection.enabled

@@ -24,7 +24,7 @@ lease_safety_margin_seconds = 10
 enabled = true
 required = false
 strategy = "adaptive"
-max_probes_per_endpoint = 38
+max_probes_per_endpoint = 50
 confidence_threshold = 80
 zgrab_path = "/usr/local/bin/zgrab2"
 senders = 20
@@ -40,6 +40,13 @@ enabled = true
 concurrency = 4
 probe_timeout_seconds = 3
 max_stage_seconds = 60
+
+[service_detection.c2_probe]
+enabled = true
+concurrency = 0
+probe_timeout_seconds = 3
+max_stage_seconds = 0
+probes = []
 
 [dns]
 enabled = true

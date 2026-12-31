@@ -99,11 +99,7 @@ impl Request {
             Protocol::Ike => {
                 // RFC 7296 minimal IKEv2 IKE_SA_INIT with non-zero random 8-byte Initiator SPI.
                 ids[0] |= 0x01;
-                let mut sa = vec![
-                    // SA payload header: Next=Nonce(40), Critical=0, Len=44
-                    40, 0, 0, 44,
-                    // Proposal #1: Last=0, Res=0, Len=40, Num=1, Proto=IKE(1), SPIsize=0, Transforms=4
-                    0, 0, 0, 40, 1, 1, 0, 4,
+                let transforms: &[u8] = &[
                     // Transform 1: ENCR AES-CBC (12), Key Length=128 (0x800e 0x0080)
                     3, 0, 0, 12, 1, 0, 0, 12, 0x80, 0x0e, 0x00, 0x80,
                     // Transform 2: PRF HMAC-SHA2-256 (5)
@@ -111,6 +107,17 @@ impl Request {
                     3, 0, 0, 8, 3, 0, 0, 12, // Transform 4: DH Group 14 MODP-2048 (14)
                     0, 0, 0, 8, 4, 0, 0, 14,
                 ];
+                let proposal_len = (8 + transforms.len()) as u16;
+                let sa_len = (4 + usize::from(proposal_len)) as u16;
+                let mut sa = Vec::with_capacity(usize::from(sa_len));
+                // SA payload header: Next=Nonce(40), Critical=0, Len=48
+                sa.extend_from_slice(&[40, 0]);
+                sa.extend_from_slice(&sa_len.to_be_bytes());
+                // Proposal #1: Last=0, Res=0, Len=44, Num=1, Proto=IKE(1), SPIsize=0, Transforms=4
+                sa.extend_from_slice(&[0, 0]);
+                sa.extend_from_slice(&proposal_len.to_be_bytes());
+                sa.extend_from_slice(&[1, 1, 0, 4]);
+                sa.extend_from_slice(transforms);
                 // Minimal Nonce payload: Next=0, Critical=0, Len=20 (4 hdr + 16 nonce bytes)
                 let mut nonce = vec![0, 0, 0, 20];
                 nonce.extend_from_slice(&ids);
@@ -617,40 +624,58 @@ fn ipmi_response(response: &[u8], ids: &[u8; 8]) -> Option<Value> {
     }))
 }
 
+fn parse_cldap_entry(frame: &mut &[u8]) -> Option<()> {
+    let mut entry = ber_value(frame, 0x64)?;
+    ber_value(&mut entry, 0x04)?;
+    ber_value(&mut entry, 0x30)?;
+    let controls_ok = frame.is_empty() || (ber_value(frame, 0xa0).is_some() && frame.is_empty());
+    (entry.is_empty() && controls_ok).then_some(())
+}
+
+fn parse_cldap_done(frame: &mut &[u8]) -> Option<u8> {
+    let mut result = ber_value(frame, 0x65)?;
+    let [code @ 0..=127] = *ber_value(&mut result, 0x0a)? else {
+        return None;
+    };
+    ber_value(&mut result, 0x04)?;
+    ber_value(&mut result, 0x04)?;
+    if result.first() == Some(&0xa3) {
+        ber_value(&mut result, 0xa3)?;
+    }
+    let controls_ok = frame.is_empty() || (ber_value(frame, 0xa0).is_some() && frame.is_empty());
+    (result.is_empty() && controls_ok).then_some(code)
+}
+
 fn cldap_response(mut response: &[u8], ids: &[u8; 8]) -> Option<Value> {
-    let mut frame = ber_value(&mut response, 0x30)?;
-    if !response.is_empty() || ber_value(&mut frame, 0x02)? != &ids[..4] {
+    let mut first = ber_value(&mut response, 0x30)?;
+    if ber_value(&mut first, 0x02)? != &ids[..4] {
         return None;
     }
-    match frame.first().copied()? {
+    match first.first().copied()? {
         0x64 => {
-            let mut entry = ber_value(&mut frame, 0x64)?;
-            ber_value(&mut entry, 0x04)?;
-            ber_value(&mut entry, 0x30)?;
-            let controls_ok =
-                frame.is_empty() || (ber_value(&mut frame, 0xa0).is_some() && frame.is_empty());
-            if !entry.is_empty() || !controls_ok {
+            parse_cldap_entry(&mut first)?;
+            if response.is_empty() {
+                return Some(json!({
+                    "confirmation": "root_dse_search_entry"
+                }));
+            }
+            // Active Directory (MS-ADTS §6.3.3.1), Samba, and OpenLDAP commonly concatenate
+            // SearchResultEntry (0x64) + SearchResultDone (0x65) in a single UDP datagram.
+            let mut second = ber_value(&mut response, 0x30)?;
+            if !response.is_empty() || ber_value(&mut second, 0x02)? != &ids[..4] {
                 return None;
             }
+            let code = parse_cldap_done(&mut second)?;
             Some(json!({
-                "confirmation": "root_dse_search_entry"
+                "confirmation": "root_dse_search_entry_and_done",
+                "result_code": code
             }))
         }
         0x65 => {
-            let mut result = ber_value(&mut frame, 0x65)?;
-            let [code @ 0..=127] = *ber_value(&mut result, 0x0a)? else {
-                return None;
-            };
-            ber_value(&mut result, 0x04)?;
-            ber_value(&mut result, 0x04)?;
-            if result.first() == Some(&0xa3) {
-                ber_value(&mut result, 0xa3)?;
-            }
-            let controls_ok =
-                frame.is_empty() || (ber_value(&mut frame, 0xa0).is_some() && frame.is_empty());
-            if !result.is_empty() || !controls_ok {
+            if !response.is_empty() {
                 return None;
             }
+            let code = parse_cldap_done(&mut first)?;
             Some(json!({
                 "confirmation": "root_dse_search_done",
                 "result_code": code
@@ -957,6 +982,54 @@ mod tests {
         let request = Request::with_ids(Protocol::Ike, [0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8]);
         assert!(request.identify(&request.bytes).is_none());
 
+        // Verify the IKEv2 request payload chain (Header -> SA -> Proposal -> 4 Transforms -> Nonce)
+        // walks cleanly to request.bytes.len().
+        let total_len = u32::from_be_bytes([
+            request.bytes[24],
+            request.bytes[25],
+            request.bytes[26],
+            request.bytes[27],
+        ]) as usize;
+        assert_eq!(total_len, request.bytes.len());
+        let mut next_payload = request.bytes[16];
+        let mut offset = 28usize;
+        assert_eq!(next_payload, 33); // SA
+        let sa_next = request.bytes[offset];
+        let sa_len = usize::from(u16::from_be_bytes([
+            request.bytes[offset + 2],
+            request.bytes[offset + 3],
+        ]));
+        assert_eq!(sa_len, 48);
+        let prop_offset = offset + 4;
+        let prop_len = usize::from(u16::from_be_bytes([
+            request.bytes[prop_offset + 2],
+            request.bytes[prop_offset + 3],
+        ]));
+        assert_eq!(prop_len, 44);
+        assert_eq!(4 + prop_len, sa_len);
+        let mut t_off = prop_offset + 8;
+        let mut t_count = 0usize;
+        while t_off < prop_offset + prop_len {
+            let t_len = usize::from(u16::from_be_bytes([
+                request.bytes[t_off + 2],
+                request.bytes[t_off + 3],
+            ]));
+            t_off += t_len;
+            t_count += 1;
+        }
+        assert_eq!(t_count, 4);
+        assert_eq!(t_off, prop_offset + prop_len);
+        offset += sa_len;
+        next_payload = sa_next;
+        assert_eq!(next_payload, 40); // Nonce
+        let nonce_next = request.bytes[offset];
+        let nonce_len = usize::from(u16::from_be_bytes([
+            request.bytes[offset + 2],
+            request.bytes[offset + 3],
+        ]));
+        assert_eq!(nonce_next, 0);
+        assert_eq!(offset + nonce_len, request.bytes.len());
+
         // Valid IKEv2 IKE_SA_INIT Notify (NO_PROPOSAL_CHOSEN) response.
         let mut reply = Vec::new();
         reply.extend_from_slice(&request.ids);
@@ -1038,6 +1111,28 @@ mod tests {
             request.identify(&entry).unwrap()["confirmation"],
             "root_dse_search_entry"
         );
+
+        // Concatenated SearchResultEntry + SearchResultDone in a single UDP datagram (AD / Samba).
+        let mut combined = entry.clone();
+        combined.extend_from_slice(&done);
+        let parsed_combined = request.identify(&combined).unwrap();
+        assert_eq!(
+            parsed_combined["confirmation"],
+            "root_dse_search_entry_and_done"
+        );
+        assert_eq!(parsed_combined["result_code"], 0);
+
+        // Concatenated with trailing garbage rejected.
+        let mut trailing = combined.clone();
+        trailing.push(0x00);
+        assert!(request.identify(&trailing).is_none());
+
+        // Concatenated with mismatched second messageID rejected.
+        let mut wrong_second = entry.clone();
+        let mut bad_done = done.clone();
+        bad_done[4] ^= 1;
+        wrong_second.extend_from_slice(&bad_done);
+        assert!(request.identify(&wrong_second).is_none());
 
         let mut wrong_id = done.clone();
         wrong_id[4] ^= 1;

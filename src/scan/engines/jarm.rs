@@ -144,7 +144,7 @@ async fn collect(
     let mut observed_ja3s = None;
     let mut completed = 0;
     let mut attempted = 0;
-    for hello in probes.iter().take(PROBES) {
+    for (probe_index, hello) in probes.iter().take(PROBES).enumerate() {
         // Serialize launch scheduling per IP, also across distinct ports. The
         // schedule begins where the base service probes left off.
         let mut next = pacing.lock().await;
@@ -162,7 +162,9 @@ async fn collect(
             deadline.min(Instant::now() + Duration::from_secs(config.probe_timeout_seconds));
         match timeout_at(probe_deadline, probe(address, hello)).await {
             Ok(Ok((response, ja3s))) => {
-                if observed_ja3s.is_none() && ja3s.is_some() {
+                // Only take JA3S from deterministic Probe #1 so timeouts never cause
+                // JA3S drift to a differently-configured JARM ClientHello.
+                if probe_index == 0 && ja3s.is_some() {
                     observed_ja3s = ja3s;
                 }
                 statuses.push(if response.is_some() {
@@ -263,7 +265,9 @@ pub(crate) async fn enrich_block_with_domains(
                 .saturating_add(MAX_EVIDENCE_BYTES)
                 > byte_budget
             {
-                pending.clear();
+                if tasks.is_empty() {
+                    pending.clear();
+                }
                 break;
             }
             let (index, address, sni) = pending.pop_front().unwrap();
@@ -295,10 +299,15 @@ pub(crate) async fn enrich_block_with_domains(
                 if let Some(Ok((index, (evidence, ja3s)))) = result {
                     let bytes = serde_json::to_vec(&evidence).map_or(MAX_EVIDENCE_BYTES + 1, |b| b.len() + 1);
                     if bytes <= MAX_EVIDENCE_BYTES && let Some(entries) = block[index].data.as_mut().and_then(|d| d["evidence"].as_array_mut()) {
-                        if let Some(ja3s) = ja3s {
-                            attach_ja3s_to_tls_evidence(entries, &ja3s);
-                        }
-                        entries.push(evidence); added += bytes;
+                        let ja3s_bytes = ja3s.as_deref().map_or(0, |value| {
+                            if added.saturating_add(bytes).saturating_add(48) <= byte_budget {
+                                attach_ja3s_to_tls_evidence(entries, value)
+                            } else {
+                                0
+                            }
+                        });
+                        entries.push(evidence);
+                        added = added.saturating_add(bytes).saturating_add(ja3s_bytes);
                     }
                 }
             }
@@ -313,7 +322,7 @@ pub(crate) async fn enrich_block_with_domains(
     added
 }
 
-fn attach_ja3s_to_tls_evidence(entries: &mut [Value], ja3s: &str) {
+fn attach_ja3s_to_tls_evidence(entries: &mut [Value], ja3s: &str) -> usize {
     for item in entries.iter_mut().take(64) {
         let module = item["module"].as_str().unwrap_or_default();
         let tls_obj = match module {
@@ -326,16 +335,37 @@ fn attach_ja3s_to_tls_evidence(entries: &mut [Value], ja3s: &str) {
                     None
                 }
             }
-            "https" => item.pointer_mut("/result/response/request/tls_log"),
+            "https" => {
+                if item
+                    .pointer("/result/redirect_response_chain/0/request/tls_log")
+                    .is_some_and(Value::is_object)
+                {
+                    item.pointer_mut("/result/redirect_response_chain/0/request/tls_log")
+                } else {
+                    item.pointer_mut("/result/response/request/tls_log")
+                }
+            }
+            "smtps" | "imaps" | "pop3s" | "ftps" | "ldaps" | "amqps" | "mqtts" | "dot" | "doh"
+            | "smtp" | "imap" | "pop3" | "ftp" | "ldap" | "postgres" | "mysql" | "mssql" => {
+                if item["result"].get("tls").is_some_and(Value::is_object) {
+                    item["result"].get_mut("tls")
+                } else if item["result"].get("tls_log").is_some_and(Value::is_object) {
+                    item["result"].get_mut("tls_log")
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if let Some(obj) = tls_obj.and_then(Value::as_object_mut)
             && !obj.contains_key("ja3s")
         {
             obj.insert("ja3s".into(), json!(ja3s));
-            break;
+            // Account for serialized `,"ja3s":"<hex>"` bytes against byte_budget.
+            return 10 + ja3s.len();
         }
     }
+    0
 }
 
 #[cfg(test)]

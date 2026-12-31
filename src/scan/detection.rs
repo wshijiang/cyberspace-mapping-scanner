@@ -325,6 +325,7 @@ impl ProbeKind {
 
     pub(crate) fn extra_config(self) -> &'static str {
         match self {
+            Self::Banner => "hex=true\n",
             Self::Http => "endpoint=\"/\"\nmax-redirects=0\n",
             Self::Https => "use-https=true\nendpoint=\"/\"\nmax-redirects=0\n",
             Self::Ftps => "implicit-tls=true\n",
@@ -708,6 +709,19 @@ pub(crate) fn aggregate(
             let mut retained_evidence = selected_evidence
                 .map(|item| vec![retained_handshake(item)])
                 .unwrap_or_default();
+            if selected_evidence.is_none()
+                && let Some(item) = evidence.iter().find(|e| {
+                    e.module == ProbeKind::Banner.name()
+                        && e.status == "success"
+                        && (e.banner.as_deref().is_some_and(|b| !b.is_empty())
+                            || e.detail
+                                .pointer("/result/banner_hex")
+                                .and_then(Value::as_str)
+                                .is_some_and(|h| !h.is_empty()))
+                })
+            {
+                retained_evidence.push(retained_handshake(item));
+            }
             if selected_evidence.is_none() && let Some(item)=evidence.iter().find(|e| matches!(e.module.as_str(),"dot"|"doh") && e.status=="tls-error") {
                 retained_evidence.push(json!({"role":"probe_diagnostic","module":"diagnostic","result":{"probe":item.module,"status":item.status,"error_code":"tls_validation_or_handshake_failed"},"truncated":false}));
             }

@@ -627,7 +627,7 @@ pub(crate) struct ServiceDetectionConfig {
     /// Bounded TLS fingerprint collection can be disabled locally.
     pub(crate) jarm: JarmConfig,
     /// Server-controlled, two-stage, read-only C2 active probe configuration.
-    /// Defaults to disabled; managed centrally via server runtime config or per-task options.
+    /// Defaults to enabled; managed centrally via server runtime config with optional per-task opt-out.
     pub(crate) c2_probe: C2ProbeConfig,
 }
 

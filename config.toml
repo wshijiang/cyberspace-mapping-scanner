@@ -31,7 +31,7 @@ required = false
 # standard keeps one port-mapped probe; adaptive adds bounded fallback probes;
 # exhaustive tries every supported safe protocol module on each TCP endpoint.
 strategy = "adaptive"
-max_probes_per_endpoint = 38
+max_probes_per_endpoint = 50
 # Only candidates at or above this confidence are reported as identified services.
 confidence_threshold = 80
 zgrab_path = "zgrab2"
@@ -52,6 +52,15 @@ enabled = true
 concurrency = 4
 probe_timeout_seconds = 3
 max_stage_seconds = 60
+
+# Read-only two-stage C2 active probes; managed centrally by server runtime configuration.
+# concurrency = 0 and max_stage_seconds = 0 follow internal safety ceilings and stage budget.
+[service_detection.c2_probe]
+enabled = true
+concurrency = 0
+probe_timeout_seconds = 3
+max_stage_seconds = 0
+probes = []
 
 # Optional concurrent web asset enrichment for identified http/https endpoints:
 # favicon bytes (MD5-hashed server-side), external JS paths + MD5, and a

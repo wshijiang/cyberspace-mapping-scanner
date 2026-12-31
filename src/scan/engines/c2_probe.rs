@@ -2,8 +2,9 @@
 //!
 //! Security boundaries:
 //! - Never runs during default service discovery (`ProbeKind::ALL` / `adaptive` waves).
-//! - Controlled centrally by server runtime config (`service_detection.c2_probe`) or
-//!   per-task `service_probe_options.c2_active_probe`; defaults to disabled.
+//! - Controlled centrally by server runtime config (`service_detection.c2_probe`) with
+//!   optional per-task opt-out (`service_probe_options.c2_active_probe = false`); defaults
+//!   to enabled with internal sender-bounded concurrency protection.
 //! - Connects only to the exact observed `(ip, port)` socket with no DNS resolution
 //!   or redirect following, and shares per-IP pacing with base probes and JARM.
 //! - Strictly read-only: no fake check-ins/beacons, no credential/password attempts,
@@ -38,6 +39,11 @@ use tokio::{
 const MAX_HTTP_RESPONSE_BYTES: usize = 4096;
 const MAX_TLS_HANDSHAKE_BYTES: usize = 65_536;
 const MAX_EVIDENCE_BYTES: usize = 4096;
+/// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic ServerHello.random value.
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 
 static INSECURE_TLS_CONNECTOR: LazyLock<Option<SslConnector>> = LazyLock::new(|| {
     let mut builder = SslConnector::builder(SslMethod::tls_client()).ok()?;
@@ -127,7 +133,10 @@ fn parse_tls_handshake_messages(handshake_bytes: &[u8]) -> TlsHandshakeObservati
             }
             13 => {
                 obs.certificate_request = true;
-                if let Some((types_count, ca_count)) = parse_certificate_request_body(body) {
+                let tls_version = obs.server_hello.as_ref().map(|sh| sh.version);
+                if let Some((types_count, ca_count)) =
+                    parse_certificate_request_body(body, tls_version)
+                {
                     obs.cert_types_count = types_count;
                     obs.cert_authorities_count = ca_count;
                 }
@@ -144,6 +153,10 @@ fn parse_server_hello_body(body: &[u8]) -> Option<ServerHelloSummary> {
     if body.len() < 35 {
         return None;
     }
+    // Filter out TLS 1.3 HelloRetryRequest messages which share handshake type 2.
+    if body[2..34] == HELLO_RETRY_REQUEST_RANDOM {
+        return None;
+    }
     let version = u16::from_be_bytes([body[0], body[1]]);
     let sid_len = usize::from(body[34]);
     let mut pos = 35usize.checked_add(sid_len)?;
@@ -154,16 +167,25 @@ fn parse_server_hello_body(body: &[u8]) -> Option<ServerHelloSummary> {
     pos += 3; // cipher_suite (2) + compression_method (1)
 
     let mut extension_ids = Vec::new();
-    if pos + 2 <= body.len() {
+    if pos < body.len() {
+        if pos + 2 > body.len() {
+            return None;
+        }
         let ext_total = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
         pos += 2;
-        let ext_end = pos.saturating_add(ext_total).min(body.len());
-        while pos + 4 <= ext_end && extension_ids.len() < 128 {
+        let ext_end = pos.checked_add(ext_total)?;
+        if ext_end > body.len() {
+            return None;
+        }
+        while pos < ext_end {
+            if pos + 4 > ext_end || extension_ids.len() >= 128 {
+                return None;
+            }
             let ext_id = u16::from_be_bytes([body[pos], body[pos + 1]]);
             let ext_len = usize::from(u16::from_be_bytes([body[pos + 2], body[pos + 3]]));
             pos += 4;
-            if pos.saturating_add(ext_len) > ext_end {
-                break;
+            if pos.checked_add(ext_len)? > ext_end {
+                return None;
             }
             extension_ids.push(ext_id);
             pos += ext_len;
@@ -184,21 +206,23 @@ fn parse_server_hello_body(body: &[u8]) -> Option<ServerHelloSummary> {
     })
 }
 
-fn parse_certificate_request_body(body: &[u8]) -> Option<(usize, usize)> {
-    // TLS 1.2 CertificateRequest:
-    // opaque certificate_types<1..2^8-1>
-    // SignatureAndHashAlgorithm supported_signature_algorithms<2..2^16-2>
-    // DistinguishedName certificate_authorities<0..2^16-1>
+fn parse_certificate_request_body(body: &[u8], tls_version: Option<u16>) -> Option<(usize, usize)> {
+    // TLS 1.0/1.1 CertificateRequest:
+    //   opaque certificate_types<1..2^8-1>
+    //   DistinguishedName certificate_authorities<0..2^16-1>
+    // TLS 1.2 (0x0303) inserts supported_signature_algorithms<2..2^16-2> in between.
     if body.is_empty() {
         return None;
     }
     let types_len = usize::from(body[0]);
     let mut pos = 1usize.checked_add(types_len)?;
-    if pos.checked_add(2)? > body.len() {
-        return Some((types_len, 0));
+    if tls_version.is_none_or(|v| v >= 0x0303) {
+        if pos.checked_add(2)? > body.len() {
+            return Some((types_len, 0));
+        }
+        let sig_algs_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+        pos = pos.checked_add(2)?.checked_add(sig_algs_len)?;
     }
-    let sig_algs_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
-    pos = pos.checked_add(2)?.checked_add(sig_algs_len)?;
     if pos.checked_add(2)? > body.len() {
         return Some((types_len, 0));
     }
@@ -300,10 +324,52 @@ fn parse_raw_http_response(raw: &[u8]) -> Option<RawHttpResponse> {
 }
 
 fn is_enabled(config: &ServiceDetectionConfig) -> bool {
-    if config.probe_options.c2_active_probe == Some(false) {
-        return false;
+    // Global/remote disable cannot be bypassed by per-task options; per-task opt-out still works.
+    config.c2_probe.enabled && config.probe_options.c2_active_probe != Some(false)
+}
+
+fn is_common_public_ca(issuer_dn: &str) -> bool {
+    let lower = issuer_dn.to_ascii_lowercase();
+    [
+        "let's encrypt",
+        "isrg",
+        "cloudflare",
+        "google trust services",
+        "digicert",
+        "sectigo",
+        "globalsign",
+        "zerossl",
+        "amazon",
+        "entrust",
+        "godaddy",
+        "go daddy",
+        "comodo",
+        "buypass",
+        "actalis",
+        "geotrust",
+        "rapidssl",
+        "thawte",
+        "starfield",
+        "usertrust",
+        "identrust",
+    ]
+    .iter()
+    .any(|ca| lower.contains(ca))
+}
+
+fn format_http_host(address: SocketAddr, sni: &str) -> String {
+    if !sni.is_empty() {
+        if sni.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{sni}]")
+        } else {
+            sni.to_owned()
+        }
+    } else {
+        match address.ip() {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        }
     }
-    config.c2_probe.enabled || config.probe_options.c2_active_probe == Some(true)
 }
 
 fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2ProbeKind> {
@@ -318,11 +384,11 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
     };
 
     let mut has_tls = false;
-    let mut tls_failed_or_ecdsa_or_mtls = false;
+    let mut tls_failed_or_private_ecdsa_or_mtls = false;
     let mut has_http_404 = false;
     let mut has_https_404 = false;
-    let mut has_non_200_or_no_http_on_tls = false;
-    let mut seen_https_ok_standard_web = false;
+    let mut has_suspicious_https = false;
+    let mut seen_standard_https = false;
     let mut existing_modules = HashSet::new();
 
     for item in evidence.iter().take(64) {
@@ -359,7 +425,7 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
                     .pointer("/handshake_log/certificate_request")
                     .is_some_and(|v| !v.is_null())
             {
-                tls_failed_or_ecdsa_or_mtls = true;
+                tls_failed_or_private_ecdsa_or_mtls = true;
             }
             if let Some(leaf) = tls
                 .pointer("/handshake_log/server_certificates/certificate/parsed")
@@ -370,13 +436,17 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                let issuer_empty = leaf["issuer_dn"].as_str().is_none_or(str::is_empty);
+                let issuer_dn = leaf["issuer_dn"].as_str().unwrap_or_default();
+                let issuer_empty = issuer_dn.is_empty();
                 let self_signed = leaf
                     .pointer("/signature/self_signed")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if sig.contains("ecdsa") || issuer_empty || self_signed {
-                    tls_failed_or_ecdsa_or_mtls = true;
+                if issuer_empty
+                    || self_signed
+                    || (sig.contains("ecdsa") && !is_common_public_ca(issuer_dn))
+                {
+                    tls_failed_or_private_ecdsa_or_mtls = true;
                 }
             }
         }
@@ -389,10 +459,11 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
             let code = response["status_code"].as_u64();
             if code == Some(404) {
                 let len = response["content_length"].as_u64();
-                let empty_body = response["body"]
+                let len_small = len.is_none_or(|n| n <= 64);
+                let body_small = response["body"]
                     .as_str()
                     .is_none_or(|b| b.trim().is_empty() || b.len() <= 64);
-                if len == Some(0) || empty_body {
+                if len == Some(0) || (len_small && body_small) {
                     if module == "https" {
                         has_https_404 = true;
                     } else {
@@ -402,9 +473,9 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
             }
             if module == "https" {
                 if matches!(code, Some(400 | 404 | 405)) || code.is_none() {
-                    has_non_200_or_no_http_on_tls = true;
-                } else if code == Some(200) {
-                    seen_https_ok_standard_web = true;
+                    has_suspicious_https = true;
+                } else if matches!(code, Some(200 | 301 | 302 | 303 | 307 | 308 | 401 | 403)) {
+                    seen_standard_https = true;
                 }
             }
         }
@@ -412,7 +483,7 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
 
     let mut planned = Vec::new();
     if has_tls
-        && (has_non_200_or_no_http_on_tls || !seen_https_ok_standard_web)
+        && (has_suspicious_https || !seen_standard_https)
         && c2.allows_probe("havoc_ws")
         && !existing_modules.contains("c2_havoc_ws")
     {
@@ -427,7 +498,7 @@ fn select_probes(service: &ServiceObservation, c2: &C2ProbeConfig) -> Vec<C2Prob
         });
     }
     if has_tls
-        && tls_failed_or_ecdsa_or_mtls
+        && tls_failed_or_private_ecdsa_or_mtls
         && c2.allows_probe("sliver_mtls_probe")
         && !existing_modules.contains("c2_sliver_mtls")
     {
@@ -494,11 +565,7 @@ async fn run_havoc_ws(address: SocketAddr, sni: &str) -> Result<Value, &'static 
         .fill(&mut key_bytes)
         .map_err(|_| "rng_error")?;
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
-    let host = if sni.is_empty() {
-        address.ip().to_string()
-    } else {
-        sni.to_owned()
-    };
+    let host = format_http_host(address, sni);
     let request = format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
@@ -535,11 +602,7 @@ async fn run_cobalt_http_404(
     sni: &str,
     use_tls: bool,
 ) -> Result<Value, &'static str> {
-    let host = if sni.is_empty() {
-        address.ip().to_string()
-    } else {
-        sni.to_owned()
-    };
+    let host = format_http_host(address, sni);
     let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     let resp = if use_tls {
         let mut tls = open_tls(address, sni).await?;
@@ -761,8 +824,10 @@ pub(crate) async fn enrich_block_with_domains(
     } else {
         deadline.min(Instant::now() + Duration::from_secs(config.c2_probe.max_stage_seconds))
     };
+    // Protect against FD / socket exhaustion when concurrency == 0 ("unlimited")
+    // by capping concurrent active probes to the scanner's sender budget (at most 32).
     let concurrency_limit = if config.c2_probe.concurrency == 0 {
-        usize::MAX
+        (config.senders as usize).clamp(1, 32)
     } else {
         config.c2_probe.concurrency
     };
@@ -802,7 +867,9 @@ pub(crate) async fn enrich_block_with_domains(
                 .saturating_add(MAX_EVIDENCE_BYTES)
                 > byte_budget
             {
-                pending.clear();
+                if tasks.is_empty() {
+                    pending.clear();
+                }
                 break;
             }
             let (index, address, sni, kind) = pending.pop_front().unwrap();
@@ -1080,6 +1147,161 @@ mod tests {
         assert_eq!(
             ev["result"]["ja3s"],
             hex::encode(Md5::digest(b"771,49199,"))
+        );
+    }
+
+    #[test]
+    fn rejects_hello_retry_request_and_truncated_extensions_for_ja3s() {
+        let mut hrr = vec![0x03, 0x03];
+        hrr.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        hrr.push(0);
+        hrr.extend_from_slice(&[0x13, 0x01, 0x00]);
+        assert!(parse_server_hello_body(&hrr).is_none());
+
+        let mut truncated = vec![0x03, 0x03];
+        truncated.extend_from_slice(&[0x22; 32]);
+        truncated.push(0);
+        truncated.extend_from_slice(&[0xc0, 0x2f, 0x00]);
+        // Claims 10 bytes of extensions, only 4 provided.
+        truncated.extend_from_slice(&[0x00, 0x0a, 0x00, 0x17, 0x00, 0x00]);
+        assert!(parse_server_hello_body(&truncated).is_none());
+    }
+
+    #[test]
+    fn parses_tls11_certificate_request_without_signature_algorithms() {
+        // TLS 1.1 CertificateRequest: 1 cert type (64), then directly CA list with 1 DN ("abc").
+        let cert_req = [1u8, 64, 0, 5, 0, 3, b'a', b'b', b'c'];
+        let parsed = parse_certificate_request_body(&cert_req, Some(0x0302)).unwrap();
+        assert_eq!(parsed, (1, 1));
+    }
+
+    #[test]
+    fn select_probes_filters_public_ca_standard_https_and_large_truncated_404() {
+        let c2 = C2ProbeConfig::default();
+        let make_service = |evidence: Value| ServiceObservation {
+            ip: "192.0.2.1".into(),
+            port: 443,
+            protocol: "tcp".into(),
+            service: Some("https".into()),
+            banner: None,
+            source: "zgrab2".into(),
+            observed_at: 1,
+            data: Some(json!({"schema_version": 2, "evidence": evidence})),
+        };
+
+        // Public Let's Encrypt ECDSA cert + HTTPS 301 redirect: should trigger neither Sliver nor Havoc.
+        let public_web = make_service(json!([{
+            "module": "https",
+            "status": "success",
+            "result": {
+                "response": {
+                    "status_code": 301,
+                    "request": {
+                        "tls_log": {
+                            "handshake_log": {
+                                "server_hello": {"version": {"name": "TLSv1.3"}},
+                                "server_certificates": {
+                                    "certificate": {
+                                        "parsed": {
+                                            "issuer_dn": "C=US, O=Let's Encrypt, CN=E5",
+                                            "signature": {
+                                                "self_signed": false,
+                                                "signature_algorithm": {"name": "ECDSA-SHA384"}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }]));
+        assert!(select_probes(&public_web, &c2).is_empty());
+
+        // Large 404 whose body was omitted/truncated: must not trigger CobaltStrikeHttp404.
+        let large_404 = make_service(json!([{
+            "module": "http",
+            "status": "success",
+            "result": {
+                "response": {"status_code": 404, "content_length": 4096}
+            }
+        }]));
+        assert!(select_probes(&large_404, &c2).is_empty());
+
+        // Disabled global c2_probe cannot be bypassed by per-task c2_active_probe=true.
+        let mut disabled = ServiceDetectionConfig::default();
+        disabled.c2_probe.enabled = false;
+        disabled.probe_options.c2_active_probe = Some(true);
+        assert!(!is_enabled(&disabled));
+
+        // IPv6 host header formatting wraps literal IPv6 in brackets.
+        let v6_addr: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(format_http_host(v6_addr, ""), "[2001:db8::1]");
+        assert_eq!(format_http_host(v6_addr, "2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(format_http_host(v6_addr, "c2.example"), "c2.example");
+    }
+
+    #[tokio::test]
+    async fn budget_reservation_waits_for_inflight_instead_of_clearing_pending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nDate: Wed, 01 Jan 2025 00:00:00 GMT\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let make_obs = || ServiceObservation {
+            ip: addr.ip().to_string(),
+            port: addr.port(),
+            protocol: "tcp".into(),
+            service: Some("http".into()),
+            banner: None,
+            source: "zgrab2".into(),
+            observed_at: 100,
+            data: Some(json!({
+                "schema_version": 2,
+                "evidence": [{"module": "http", "status": "success", "result": {
+                    "response": {"status_code": 404, "content_length": 0, "body": ""}
+                }}]
+            })),
+        };
+        let mut block = vec![make_obs(), make_obs()];
+        let domains = vec![Some("a.example".into()), Some("b.example".into())];
+        let cfg = enabled_config();
+        // Budget fits 1 reservation (4096B) at a time, but easily holds 2 actual results (~500B each).
+        let bytes = enrich_block_with_domains(
+            &cfg,
+            &mut block,
+            &domains,
+            Instant::now() + Duration::from_secs(3),
+            &AtomicBool::new(false),
+            &mut HashMap::new(),
+            5000,
+        )
+        .await;
+        server.await.unwrap();
+        assert!(bytes > 0);
+        assert_eq!(
+            block[0].data.as_ref().unwrap()["evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            block[1].data.as_ref().unwrap()["evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
     }
 }
