@@ -554,13 +554,28 @@ async fn finalize_chunk(
     )
     .await;
 
+    let c2_bytes = super::c2_probe::enrich_block_with_domains(
+        config,
+        &mut services,
+        &sni_domains,
+        deadline,
+        cancel_requested,
+        pacing,
+        max_result_bytes.saturating_sub(total_bytes.saturating_add(jarm_bytes)),
+    )
+    .await;
+
     let _web_bytes = super::web_content::enrich_block_with_domains(
         config,
         &mut services,
         &host_domains,
         deadline,
         cancel_requested,
-        max_result_bytes.saturating_sub(total_bytes.saturating_add(jarm_bytes)),
+        max_result_bytes.saturating_sub(
+            total_bytes
+                .saturating_add(jarm_bytes)
+                .saturating_add(c2_bytes),
+        ),
     )
     .await;
 

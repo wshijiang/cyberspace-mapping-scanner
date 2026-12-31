@@ -548,6 +548,8 @@ pub(crate) struct ServiceProbeOptions {
     pub(crate) server_name: Option<String>,
     pub(crate) doh_path: Option<String>,
     pub(crate) tls_ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) c2_active_probe: Option<bool>,
 }
 impl ServiceProbeOptions {
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -624,6 +626,60 @@ pub(crate) struct ServiceDetectionConfig {
     pub(crate) xmrig_summary: bool,
     /// Bounded TLS fingerprint collection can be disabled locally.
     pub(crate) jarm: JarmConfig,
+    /// Server-controlled, two-stage, read-only C2 active probe configuration.
+    /// Defaults to disabled; managed centrally via server runtime config or per-task options.
+    pub(crate) c2_probe: C2ProbeConfig,
+}
+
+pub(crate) const SUPPORTED_C2_PROBES: [&str; 3] =
+    ["havoc_ws", "cobalt_strike_http_404", "sliver_mtls_probe"];
+
+/// Optional, bounded, strictly read-only C2 active probe stage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(crate) struct C2ProbeConfig {
+    pub(crate) enabled: bool,
+    pub(crate) concurrency: usize,
+    pub(crate) probe_timeout_seconds: u64,
+    pub(crate) max_stage_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) probes: Vec<String>,
+}
+
+impl Default for C2ProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            concurrency: 2,
+            probe_timeout_seconds: 3,
+            max_stage_seconds: 30,
+            probes: Vec::new(),
+        }
+    }
+}
+
+impl C2ProbeConfig {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !(1..=8).contains(&self.concurrency)
+            || !(1..=15).contains(&self.probe_timeout_seconds)
+            || !(1..=600).contains(&self.max_stage_seconds)
+        {
+            return Err("c2_probe bounds: concurrency 1..8, probe_timeout_seconds 1..15, max_stage_seconds 1..600".into());
+        }
+        if self.probes.len() > 16
+            || self
+                .probes
+                .iter()
+                .any(|p| !SUPPORTED_C2_PROBES.contains(&p.as_str()))
+        {
+            return Err("c2_probe contains unsupported probe identifier".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allows_probe(&self, name: &str) -> bool {
+        self.probes.is_empty() || self.probes.iter().any(|p| p == name)
+    }
 }
 
 /// Optional, bounded Salesforce JARM collection. Ten connections per TLS endpoint.
@@ -780,6 +836,7 @@ impl Default for ServiceDetectionConfig {
             web_content: WebContentConfig::default(),
             xmrig_summary: false,
             jarm: JarmConfig::default(),
+            c2_probe: C2ProbeConfig::default(),
         }
     }
 }

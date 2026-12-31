@@ -61,12 +61,16 @@ fn eligible(service: &ServiceObservation) -> bool {
     })
 }
 
-async fn probe(address: SocketAddr, hello: &[u8]) -> Result<Option<TlsServerHello>, &'static str> {
+async fn probe(
+    address: SocketAddr,
+    hello: &[u8],
+) -> Result<(Option<TlsServerHello>, Option<String>), &'static str> {
     let mut stream = TcpStream::connect(address)
         .await
         .map_err(|_| "connect_error")?;
     stream.write_all(hello).await.map_err(|_| "write_error")?;
     let mut decoder = ServerHelloDecoder::new();
+    let mut handshake_bytes = Vec::new();
     let mut total = 0;
     loop {
         let mut header = [0; 5];
@@ -78,7 +82,7 @@ async fn probe(address: SocketAddr, hello: &[u8]) -> Result<Option<TlsServerHell
             .map_err(|_| "read_error")?;
         if n == 0 {
             return if total == 0 {
-                Ok(None)
+                Ok((None, None))
             } else {
                 Err("truncated")
             };
@@ -101,7 +105,7 @@ async fn probe(address: SocketAddr, hello: &[u8]) -> Result<Option<TlsServerHell
         let (parsed, _) = TlsRecord::try_from_bytes(&record).map_err(|_| "malformed")?;
         if parsed.content_type() == &TlsContentType(21) {
             return if size == 2 {
-                Ok(None)
+                Ok((None, None))
             } else {
                 Err("malformed")
             };
@@ -109,8 +113,14 @@ async fn probe(address: SocketAddr, hello: &[u8]) -> Result<Option<TlsServerHell
         if parsed.content_type() != &TlsContentType::HANDSHAKE {
             return Err("unexpected_record");
         }
+        if handshake_bytes.len() < 16_384 {
+            let remaining = 16_384 - handshake_bytes.len();
+            handshake_bytes.extend_from_slice(&record[5..5 + size.min(remaining)]);
+        }
         if let Some(hello) = decoder.push_record(&parsed).map_err(|_| "malformed")? {
-            return Ok(Some(hello));
+            let ja3s = super::c2_probe::parse_server_hello_ja3s(&handshake_bytes)
+                .map(|summary| summary.ja3s);
+            return Ok((Some(hello), ja3s));
         }
     }
 }
@@ -122,12 +132,16 @@ async fn collect(
     deadline: Instant,
     pacing: Arc<Mutex<Instant>>,
     rate: u32,
-) -> Value {
+) -> (Value, Option<String>) {
     let Ok(probes) = netfp::generate_jarm_probes(&sni) else {
-        return json!({"module":"jarm", "status":"error", "error":"invalid_sni"});
+        return (
+            json!({"module":"jarm", "status":"error", "error":"invalid_sni"}),
+            None,
+        );
     };
     let mut responses = Vec::with_capacity(PROBES);
     let mut statuses = Vec::with_capacity(PROBES);
+    let mut observed_ja3s = None;
     let mut completed = 0;
     let mut attempted = 0;
     for hello in probes.iter().take(PROBES) {
@@ -147,7 +161,10 @@ async fn collect(
         let probe_deadline =
             deadline.min(Instant::now() + Duration::from_secs(config.probe_timeout_seconds));
         match timeout_at(probe_deadline, probe(address, hello)).await {
-            Ok(Ok(response)) => {
+            Ok(Ok((response, ja3s))) => {
+                if observed_ja3s.is_none() && ja3s.is_some() {
+                    observed_ja3s = ja3s;
+                }
                 statuses.push(if response.is_some() {
                     "server_hello"
                 } else {
@@ -169,14 +186,21 @@ async fn collect(
     let has_hello = responses.iter().any(Option::is_some);
     let fingerprint =
         (completed == PROBES && has_hello).then(|| netfp::jarm_fingerprint(&responses));
-    json!({
-        "module": "jarm",
-        "status": if fingerprint.is_some() { "success" } else if completed == PROBES { "no_response" } else { "partial" },
-        "result": {"fingerprint": fingerprint, "expected_probes": PROBES,
-            "attempted_probes": attempted, "completed_probes": completed, "probe_statuses": statuses,
-            "active_probe": true, "profile": "salesforce-jarm", "collector": "netfp/0.2.1",
-            "sni": sni, "observed_at": chrono::Utc::now().timestamp_millis()}
-    })
+    let mut result = json!({"fingerprint": fingerprint, "expected_probes": PROBES,
+        "attempted_probes": attempted, "completed_probes": completed, "probe_statuses": statuses,
+        "active_probe": true, "profile": "salesforce-jarm", "collector": "netfp/0.2.1",
+        "sni": sni, "observed_at": chrono::Utc::now().timestamp_millis()});
+    if let Some(ja3s) = &observed_ja3s {
+        result["ja3s"] = json!(ja3s);
+    }
+    (
+        json!({
+            "module": "jarm",
+            "status": if fingerprint.is_some() { "success" } else if completed == PROBES { "no_response" } else { "partial" },
+            "result": result
+        }),
+        observed_ja3s,
+    )
 }
 
 pub(crate) async fn enrich_block(
@@ -268,9 +292,12 @@ pub(crate) async fn enrich_block_with_domains(
         tokio::select! {
             result = tasks.join_next() => {
                 reserved = reserved.saturating_sub(MAX_EVIDENCE_BYTES);
-                if let Some(Ok((index, evidence))) = result {
+                if let Some(Ok((index, (evidence, ja3s)))) = result {
                     let bytes = serde_json::to_vec(&evidence).map_or(MAX_EVIDENCE_BYTES + 1, |b| b.len() + 1);
                     if bytes <= MAX_EVIDENCE_BYTES && let Some(entries) = block[index].data.as_mut().and_then(|d| d["evidence"].as_array_mut()) {
+                        if let Some(ja3s) = ja3s {
+                            attach_ja3s_to_tls_evidence(entries, &ja3s);
+                        }
                         entries.push(evidence); added += bytes;
                     }
                 }
@@ -284,6 +311,31 @@ pub(crate) async fn enrich_block_with_domains(
         pacing.insert(ip, *schedule.lock().await);
     }
     added
+}
+
+fn attach_ja3s_to_tls_evidence(entries: &mut [Value], ja3s: &str) {
+    for item in entries.iter_mut().take(64) {
+        let module = item["module"].as_str().unwrap_or_default();
+        let tls_obj = match module {
+            "tls" => {
+                if item["result"].get("tls").is_some_and(Value::is_object) {
+                    item["result"].get_mut("tls")
+                } else if item["result"].get("handshake_log").is_some() {
+                    item.get_mut("result")
+                } else {
+                    None
+                }
+            }
+            "https" => item.pointer_mut("/result/response/request/tls_log"),
+            _ => None,
+        };
+        if let Some(obj) = tls_obj.and_then(Value::as_object_mut)
+            && !obj.contains_key("ja3s")
+        {
+            obj.insert("ja3s".into(), json!(ja3s));
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +549,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(fixture(listener, response));
-            let result = collect(
+            let (result, _) = collect(
                 address,
                 "inventory.invalid".into(),
                 options().jarm,

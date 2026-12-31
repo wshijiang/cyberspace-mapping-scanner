@@ -148,6 +148,7 @@ pub(crate) struct ScanCapabilities {
     pub(crate) max_service_probes: usize,
     pub(crate) max_supported_service_probes: usize,
     pub(crate) service_protocols: Vec<&'static str>,
+    pub(crate) c2_active_probes: Vec<&'static str>,
 }
 
 impl ScanCapabilities {
@@ -197,6 +198,11 @@ impl ScanCapabilities {
                     .chain(INVENTORY_SERVICES)
                     .chain(ProbeKind::INVENTORY_ONLY.map(ProbeKind::name))
                     .collect()
+            } else {
+                vec![]
+            },
+            c2_active_probes: if service.enabled {
+                crate::types::SUPPORTED_C2_PROBES.to_vec()
             } else {
                 vec![]
             },
