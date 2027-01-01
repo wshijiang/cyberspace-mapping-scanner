@@ -53,6 +53,8 @@ pub(crate) struct RemoteServiceDetectionConfig {
     pub(crate) web_content: Option<crate::types::WebContentConfig>,
     #[serde(default)]
     pub(crate) jarm: Option<crate::types::JarmConfig>,
+    #[serde(default)]
+    pub(crate) c2_probe: Option<crate::types::C2ProbeConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -247,6 +249,9 @@ impl RuntimeConfiguration {
             jarm.enabled = self.local_service.jarm.enabled && remote_jarm.enabled;
             service.jarm = jarm;
         }
+        if let Some(remote_c2) = &remote.service_detection.c2_probe {
+            service.c2_probe = remote_c2.clone();
+        }
         let mut dns = self.local_dns.clone();
         dns.enabled = self.local_dns_enabled && remote.dns.enabled;
         dns.record_types = remote.dns.record_types.clone();
@@ -325,6 +330,9 @@ impl RemoteRuntimeConfiguration {
         }
         if let Some(jarm) = &self.service_detection.jarm {
             jarm.validate()?;
+        }
+        if let Some(c2_probe) = &self.service_detection.c2_probe {
+            c2_probe.validate()?;
         }
         if let Some(web) = &self.service_detection.web_content {
             web.validate()

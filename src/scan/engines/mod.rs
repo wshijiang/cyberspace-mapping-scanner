@@ -1,3 +1,4 @@
+pub(crate) mod c2_probe;
 pub(crate) mod dns;
 pub(crate) mod domain_probe;
 pub(crate) mod jarm;

@@ -17,7 +17,7 @@ use tokio::{
     time::{Duration, Instant, sleep, timeout_at},
 };
 
-pub(crate) const INVENTORY_SERVICES: [&str; 16] = [
+pub(crate) const INVENTORY_SERVICES: [&str; 20] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -34,6 +34,10 @@ pub(crate) const INVENTORY_SERVICES: [&str; 16] = [
     "nbns",
     "sip",
     "memcached_udp",
+    "ike",
+    "ipmi",
+    "cldap",
+    "l2tp",
 ];
 
 pub(crate) fn uses_tls(service: &str) -> bool {

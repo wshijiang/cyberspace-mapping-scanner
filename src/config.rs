@@ -191,6 +191,10 @@ fn validate(cfg: &AppConfig) -> Result<(), ScannerError> {
         .jarm
         .validate()
         .map_err(ScannerError::Config)?;
+    cfg.service_detection
+        .c2_probe
+        .validate()
+        .map_err(ScannerError::Config)?;
     let rules: &[(&str, bool, &str)] = &[
         (
             "scanner.c_server",
@@ -281,7 +285,7 @@ fn validate(cfg: &AppConfig) -> Result<(), ScannerError> {
             "service_detection.max_probes_per_endpoint",
             !(1..=crate::scan::MAX_SERVICE_PROBES)
                 .contains(&cfg.service_detection.max_probes_per_endpoint),
-            "must be between 1 and 32",
+            "must be between 1 and 50",
         ),
         (
             "service_detection.confidence_threshold",

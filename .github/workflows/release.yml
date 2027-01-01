@@ -37,7 +37,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
     container:
-      image: rust:1.98.0-bookworm
+      image: rust:1.99.0-bookworm
     env:
       BUILD_TARGET: ${{ matrix.target }}
     defaults:
