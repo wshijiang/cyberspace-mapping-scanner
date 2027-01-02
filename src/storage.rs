@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredIdentity {
@@ -19,6 +19,7 @@ pub(crate) struct StoredIdentity {
 pub(crate) struct StoredUpload {
     pub(crate) scanner_id: String,
     pub(crate) task_id: Uuid,
+    pub(crate) execution_id: Option<Uuid>,
     pub(crate) upload_id: Uuid,
     pub(crate) next_batch_index: u32,
     pub(crate) observations: Vec<ScanObservation>,
@@ -166,6 +167,7 @@ impl StateStore {
         };
         let payload = serde_json::to_vec(&serde_json::json!({
             "scanner_id": upload.scanner_id, "task_id": upload.task_id,
+            "execution_id": upload.execution_id,
             "upload_id": upload.upload_id, "next_batch_index": upload.next_batch_index,
             "observations": upload.observations,
         }))?;
@@ -203,10 +205,46 @@ impl StateStore {
         origin: &str,
         key: &str,
     ) -> Result<Option<crate::journal::Checkpoint>, ScannerError> {
-        let header: Option<(String, usize, usize, u64, Option<i64>)> = self.connection.query_row(
-            "SELECT scan_key, stage, chunk, elapsed_ms, running_since_ms FROM scan_checkpoint WHERE server_origin=?1",
-            [origin], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
-        let Some((stored_key, stage, chunk, mut elapsed_ms, running_since)) = header else {
+        type CheckpointRow = (
+            String,
+            Option<String>,
+            usize,
+            usize,
+            u64,
+            Option<i64>,
+            Option<i64>,
+            i64,
+        );
+        let header: Option<CheckpointRow> = self
+            .connection
+            .query_row(
+                "SELECT scan_key, execution_id, stage, chunk, elapsed_ms, running_since_ms, masscan_seed, masscan_resume_index FROM scan_checkpoint WHERE server_origin=?1",
+                [origin],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            stored_key,
+            stored_execution_id,
+            stage,
+            chunk,
+            mut elapsed_ms,
+            running_since,
+            masscan_seed,
+            masscan_resume_index,
+        )) = header
+        else {
             return Ok(None);
         };
         if stored_key != key {
@@ -221,10 +259,14 @@ impl StateStore {
                     .saturating_sub(since)
                     .max(0) as u64,
             );
+            let failure_key = stored_execution_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| key.split('|').next().unwrap_or_default());
             let transaction = self.connection.unchecked_transaction()?;
             transaction.execute("UPDATE scan_checkpoint SET elapsed_ms=?2,running_since_ms=NULL WHERE server_origin=?1", params![origin,elapsed_ms])?;
             transaction.execute("INSERT INTO scan_retry(server_origin,task_id,failures,retry_at_ms) VALUES (?1,?2,1,0) ON CONFLICT(server_origin,task_id) DO UPDATE SET failures=failures+1",
-                params![origin,key.split('|').next().unwrap_or_default()])?;
+                params![origin,failure_key])?;
             transaction.commit()?;
         }
         let mut statement = self.connection.prepare(
@@ -239,14 +281,31 @@ impl StateStore {
             stage,
             chunk,
             elapsed_ms,
+            masscan_seed: masscan_seed.map(|v| v as u64),
+            masscan_resume_index: masscan_resume_index.max(0) as u64,
             observations,
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn save_checkpoint(
         &self,
         origin: &str,
         key: &str,
+        stage: usize,
+        chunk: usize,
+        elapsed_ms: u64,
+        part: Option<&[ScanObservation]>,
+    ) -> Result<(), ScannerError> {
+        self.save_checkpoint_with_execution(origin, key, None, stage, chunk, elapsed_ms, part)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_checkpoint_with_execution(
+        &self,
+        origin: &str,
+        key: &str,
+        execution_id: Option<Uuid>,
         stage: usize,
         chunk: usize,
         elapsed_ms: u64,
@@ -257,8 +316,16 @@ impl StateStore {
             "DELETE FROM scan_checkpoint WHERE server_origin=?1 AND scan_key<>?2",
             params![origin, key],
         )?;
-        transaction.execute("INSERT INTO scan_checkpoint(server_origin, scan_key, stage, chunk, elapsed_ms) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(server_origin) DO UPDATE SET stage=excluded.stage,chunk=excluded.chunk,elapsed_ms=excluded.elapsed_ms,running_since_ms=NULL",
-            params![origin,key,stage,chunk,elapsed_ms])?;
+        let exec_id = execution_id.map(|id| id.to_string());
+        transaction.execute(
+            "INSERT INTO scan_checkpoint(server_origin, scan_key, execution_id, stage, chunk, elapsed_ms) \
+             VALUES (?1,?2,?3,?4,?5,?6) \
+             ON CONFLICT(server_origin) DO UPDATE SET \
+             execution_id=COALESCE(excluded.execution_id, scan_checkpoint.execution_id), \
+             stage=excluded.stage, chunk=excluded.chunk, elapsed_ms=excluded.elapsed_ms, \
+             running_since_ms=NULL",
+            params![origin, key, exec_id, stage, chunk, elapsed_ms],
+        )?;
         if let Some(part) = part {
             if chunk == 0 && stage > 0 {
                 // Completing a stage replaces its incremental blocks with one
@@ -266,6 +333,49 @@ impl StateStore {
                 transaction.execute("DELETE FROM scan_checkpoint_part WHERE server_origin=?1 AND stage=?2 AND chunk>0", params![origin,stage-1])?;
             }
             transaction.execute("INSERT OR REPLACE INTO scan_checkpoint_part(server_origin,stage,chunk,payload) VALUES (?1,?2,?3,?4)", params![origin,stage,chunk,serde_json::to_vec(part)?])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_masscan_checkpoint(
+        &self,
+        origin: &str,
+        key: &str,
+        execution_id: Option<Uuid>,
+        stage: usize,
+        chunk: usize,
+        elapsed_ms: u64,
+        masscan_seed: u64,
+        masscan_resume_index: u64,
+        part: Option<&[ScanObservation]>,
+    ) -> Result<(), ScannerError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM scan_checkpoint WHERE server_origin=?1 AND scan_key<>?2",
+            params![origin, key],
+        )?;
+        let exec_id = execution_id.map(|id| id.to_string());
+        let seed_i64 = masscan_seed as i64;
+        let resume_i64 = i64::try_from(masscan_resume_index).unwrap_or(i64::MAX);
+        transaction.execute(
+            "INSERT INTO scan_checkpoint(server_origin, scan_key, execution_id, stage, chunk, elapsed_ms, masscan_seed, masscan_resume_index) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8) \
+             ON CONFLICT(server_origin) DO UPDATE SET \
+             execution_id=COALESCE(excluded.execution_id, scan_checkpoint.execution_id), \
+             stage=excluded.stage, chunk=excluded.chunk, elapsed_ms=excluded.elapsed_ms, \
+             masscan_seed=excluded.masscan_seed, masscan_resume_index=excluded.masscan_resume_index, \
+             running_since_ms=NULL",
+            params![origin, key, exec_id, stage, chunk, elapsed_ms, seed_i64, resume_i64],
+        )?;
+        if let Some(part) = part
+            && !part.is_empty()
+        {
+            transaction.execute(
+                "INSERT OR REPLACE INTO scan_checkpoint_part(server_origin,stage,chunk,payload) VALUES (?1,?2,?3,?4)",
+                params![origin, stage, chunk, serde_json::to_vec(part)?],
+            )?;
         }
         transaction.commit()?;
         Ok(())
@@ -451,17 +561,27 @@ impl StateStore {
         server_origin: &str,
         scanner_id: &str,
     ) -> Result<Option<StoredUpload>, ScannerError> {
-        let header: Option<(String, String, String, i64)> = self
+        type UploadHeaderRow = (String, String, Option<String>, String, i64);
+        let header: Option<UploadHeaderRow> = self
             .connection
             .query_row(
-                "SELECT scanner_id, task_id, upload_id, next_batch_index
+                "SELECT scanner_id, task_id, execution_id, upload_id, next_batch_index
                  FROM pending_upload
                  WHERE server_origin = ?1",
                 [server_origin],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((stored_scanner_id, task_id, upload_id, next_batch_index)) = header else {
+        let Some((stored_scanner_id, task_id, execution_id, upload_id, next_batch_index)) = header
+        else {
             return Ok(None);
         };
         if stored_scanner_id != scanner_id {
@@ -471,6 +591,11 @@ impl StateStore {
         }
 
         let task_id = parse_uuid(&task_id, "stored task_id")?;
+        let execution_id = execution_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| parse_uuid(value, "stored execution_id"))
+            .transpose()?;
         let upload_id = parse_uuid(&upload_id, "stored upload_id")?;
         let next_batch_index = u32::try_from(next_batch_index).map_err(|_| {
             ScannerError::Config("stored next_batch_index is outside the u32 range".into())
@@ -490,6 +615,7 @@ impl StateStore {
         Ok(Some(StoredUpload {
             scanner_id: stored_scanner_id,
             task_id,
+            execution_id,
             upload_id,
             next_batch_index,
             observations,
@@ -517,18 +643,20 @@ impl StateStore {
         server_origin: &str,
         scanner_id: &str,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         upload_id: Uuid,
         observations: &[ScanObservation],
     ) -> Result<(), ScannerError> {
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO pending_upload (
-                 server_origin, scanner_id, task_id, upload_id, next_batch_index, created_at
-             ) VALUES (?1, ?2, ?3, ?4, 0, unixepoch())",
+                 server_origin, scanner_id, task_id, execution_id, upload_id, next_batch_index, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, unixepoch())",
             params![
                 server_origin,
                 scanner_id,
                 task_id.to_string(),
+                execution_id.map(|value| value.to_string()),
                 upload_id.to_string()
             ],
         )?;
@@ -590,6 +718,7 @@ impl StateStore {
             server_origin,
             &upload.scanner_id,
             upload.task_id,
+            upload.execution_id,
             upload.upload_id,
             &upload.observations,
         )?;
@@ -699,6 +828,42 @@ fn migrate(connection: &mut Connection) -> Result<(), ScannerError> {
         transaction.execute_batch("CREATE TABLE scanner_registration(server_origin TEXT PRIMARY KEY REFERENCES scanner_identity(server_origin) ON DELETE CASCADE,fingerprint TEXT NOT NULL); PRAGMA user_version=4;")?;
         transaction.commit()?;
     }
+    if current_version < 5 {
+        let transaction = connection.transaction()?;
+        add_column_if_missing(&transaction, "pending_upload", "execution_id", "TEXT")?;
+        add_column_if_missing(&transaction, "scan_checkpoint", "execution_id", "TEXT")?;
+        add_column_if_missing(&transaction, "scan_checkpoint", "masscan_seed", "INTEGER")?;
+        add_column_if_missing(
+            &transaction,
+            "scan_checkpoint",
+            "masscan_resume_index",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        transaction.execute_batch("PRAGMA user_version=5;")?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+fn add_column_if_missing(
+    transaction: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), ScannerError> {
+    let mut statement = transaction.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(statement);
+    transaction.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+        [],
+    )?;
     Ok(())
 }
 
@@ -804,7 +969,7 @@ mod tests {
             )
             .unwrap();
         store
-            .begin_upload("origin", "scanner", task, upload, &[])
+            .begin_upload("origin", "scanner", task, None, upload, &[])
             .unwrap();
         store.connection.execute_batch("DROP TABLE scanner_registration; DROP TABLE scan_checkpoint_part; DROP TABLE scan_checkpoint; DROP TABLE scan_retry; DROP TABLE upload_archive; PRAGMA user_version=2;").unwrap();
         drop(store);
@@ -857,6 +1022,47 @@ mod tests {
     }
 
     #[test]
+    fn masscan_checkpoint_preserves_nonzero_stage_and_execution_id_retry_key() {
+        let path = database_path();
+        let task = Uuid::now_v7();
+        let exec = Uuid::now_v7();
+        let key = format!("{task}|{exec}|dns_ports");
+        let store = StateStore::open(path.clone()).unwrap();
+        let port = ScanObservation::Port(crate::scan::PortObservation {
+            ip: "198.51.100.10".to_owned(),
+            port: 443,
+            protocol: "tcp".to_owned(),
+            state: "open".to_owned(),
+            source: "masscan".to_owned(),
+            observed_at: 1_700_000_000,
+        });
+        store
+            .save_masscan_checkpoint(
+                "origin",
+                &key,
+                Some(exec),
+                1,
+                2,
+                500,
+                999,
+                1234,
+                Some(&[port]),
+            )
+            .unwrap();
+        store.start_checkpoint_block("origin").unwrap();
+        let loaded = store.load_checkpoint("origin", &key).unwrap().unwrap();
+        assert_eq!(loaded.stage, 1);
+        assert_eq!(loaded.chunk, 2);
+        assert_eq!(loaded.masscan_seed, Some(999));
+        assert_eq!(loaded.masscan_resume_index, 1234);
+        assert_eq!(loaded.observations.len(), 1);
+        assert_eq!(store.scan_failures("origin", exec).unwrap().0, 1);
+        assert_eq!(store.scan_failures("origin", task).unwrap().0, 0);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn unclean_restart_consumes_budget_and_counts_failure_only_once() {
         let path = database_path();
         let task = Uuid::now_v7();
@@ -895,7 +1101,7 @@ mod tests {
         let task = Uuid::now_v7();
         let upload = Uuid::now_v7();
         store
-            .begin_upload("origin", "scanner", task, upload, &[])
+            .begin_upload("origin", "scanner", task, None, upload, &[])
             .unwrap();
         store.archive_upload("origin", "server_cancelled").unwrap();
         assert!(store.load_upload("origin", "scanner").unwrap().is_none());
@@ -963,6 +1169,7 @@ mod tests {
                 "https://scanner.example:443",
                 "019c0000-0000-7000-8000-000000000001",
                 task_id,
+                None,
                 upload_id,
                 &[observation(443), observation(80), observation(443)],
             )
@@ -1014,6 +1221,7 @@ mod tests {
                 "https://scanner.example:443",
                 "019c0000-0000-7000-8000-000000000001",
                 Uuid::now_v7(),
+                None,
                 Uuid::now_v7(),
                 &[observation(443)],
             )
@@ -1052,6 +1260,7 @@ mod tests {
                 origin,
                 &identity.scanner_id,
                 Uuid::now_v7(),
+                None,
                 Uuid::now_v7(),
                 &[observation(443)],
             )

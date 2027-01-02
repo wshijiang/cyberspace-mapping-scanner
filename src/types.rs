@@ -14,6 +14,7 @@ pub(crate) struct CacheManager {
     pub(crate) scanner_id: String,
     pub(crate) identities: HashSet<String>,
     pub(crate) task_id: Option<Uuid>,
+    pub(crate) execution_id: Option<Uuid>,
     pub(crate) upload_id: Option<Uuid>,
     pub(crate) observations: Vec<crate::scan::ScanObservation>,
     pub(crate) next_batch_index: u32,
@@ -79,6 +80,7 @@ impl CacheManager {
                 let upload = crate::storage::StoredUpload {
                     scanner_id: scanner_id.clone(),
                     task_id,
+                    execution_id: None,
                     upload_id,
                     next_batch_index: legacy.next_batch_index,
                     observations: legacy.observations,
@@ -96,17 +98,19 @@ impl CacheManager {
             archive_legacy_state(&legacy_state_file);
         }
 
-        let (task_id, upload_id, next_batch_index, observations) = stored.map_or_else(
-            || (None, None, 0, Vec::new()),
-            |upload| {
-                (
-                    Some(upload.task_id),
-                    Some(upload.upload_id),
-                    upload.next_batch_index,
-                    upload.observations,
-                )
-            },
-        );
+        let (task_id, execution_id, upload_id, next_batch_index, observations) = stored
+            .map_or_else(
+                || (None, None, None, 0, Vec::new()),
+                |upload| {
+                    (
+                        Some(upload.task_id),
+                        upload.execution_id,
+                        Some(upload.upload_id),
+                        upload.next_batch_index,
+                        upload.observations,
+                    )
+                },
+            );
         let identities = observations
             .iter()
             .map(crate::scan::ScanObservation::identity)
@@ -117,6 +121,7 @@ impl CacheManager {
             scanner_id,
             identities,
             task_id,
+            execution_id,
             upload_id,
             observations,
             next_batch_index,
@@ -128,6 +133,7 @@ impl CacheManager {
             store.clear_upload(&self.server_origin)?;
         }
         self.task_id = None;
+        self.execution_id = None;
         self.upload_id = None;
         self.identities.clear();
         self.observations.clear();
@@ -160,10 +166,25 @@ fn archive_legacy_state(path: &std::path::Path) {
     }
 }
 
+/// Shard metadata attached by the control plane when a large task is split across scanners.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct ShardSpec {
+    pub(crate) index: u32,
+    pub(crate) total: u32,
+    #[serde(default)]
+    pub(crate) estimated_packets: u64,
+    #[serde(default)]
+    pub(crate) masscan_seed: Option<u64>,
+}
+
 /// Task assigned by the server.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct AssignedTask {
     pub(crate) task_id: Uuid,
+    #[serde(default)]
+    pub(crate) execution_id: Option<Uuid>,
+    #[serde(default)]
+    pub(crate) shard: Option<ShardSpec>,
     pub(crate) task_target: Vec<String>,
     pub(crate) task_port: String,
     #[serde(default = "default_address_family")]
@@ -459,6 +480,8 @@ pub(crate) struct ScannerResultBatchUpload<T = Vec<crate::scan::ScanObservation>
     pub(crate) protocol_version: u16,
     pub(crate) scanner_id: Uuid,
     pub(crate) task_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) execution_id: Option<Uuid>,
     pub(crate) upload_id: Uuid,
     pub(crate) batch_index: u32,
     pub(crate) is_final: bool,

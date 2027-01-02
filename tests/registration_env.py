@@ -77,8 +77,10 @@ with tempfile.TemporaryDirectory(prefix='registration-check-') as tmp:
     run('fixture-health-only','runtime-2',fail=True,health=True); assert len(calls)==3
     # Changing IDs must not orphan results waiting for upload.
     with sqlite3.connect(database) as db:
-        db.execute('INSERT INTO pending_upload VALUES(?,?,?,?,?,unixepoch())',
-                   (f'https://127.0.0.1:{port}',scanner_id,str(uuid.uuid4()),str(uuid.uuid4()),0))
+        db.execute(
+            'INSERT INTO pending_upload(server_origin,scanner_id,task_id,upload_id,next_batch_index,created_at) VALUES(?,?,?,?,?,unixepoch())',
+            (f'https://127.0.0.1:{port}',scanner_id,str(uuid.uuid4()),str(uuid.uuid4()),0),
+        )
     base['NM__REGISTRATION__SCANNER_ID']=str(uuid.uuid4())
     run('fixture-new-id','runtime-2',fail=True); assert len(calls)==3
     server.shutdown()

@@ -17,12 +17,14 @@ impl CacheManager {
             ));
         }
         self.task_id = Some(task_id);
+        self.execution_id = None;
         let upload_id = Uuid::now_v7();
         if let Some(store) = self.store.as_mut() {
             store.begin_upload(
                 &self.server_origin,
                 &self.scanner_id,
                 task_id,
+                None,
                 upload_id,
                 &[],
             )?;
@@ -32,9 +34,19 @@ impl CacheManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_task_with_observations(
         &mut self,
         task_id: Uuid,
+        observations: &[ScanObservation],
+    ) -> Result<(), ScannerError> {
+        self.begin_execution_with_observations(task_id, None, observations)
+    }
+
+    pub(crate) fn begin_execution_with_observations(
+        &mut self,
+        task_id: Uuid,
+        execution_id: Option<Uuid>,
         observations: &[ScanObservation],
     ) -> Result<(), ScannerError> {
         if self.task_id.is_some() || !self.observations.is_empty() {
@@ -54,11 +66,13 @@ impl CacheManager {
                 &self.server_origin,
                 &self.scanner_id,
                 task_id,
+                execution_id,
                 upload_id,
                 &observations,
             )?;
         }
         self.task_id = Some(task_id);
+        self.execution_id = execution_id;
         self.upload_id = Some(upload_id);
         self.next_batch_index = 0;
         self.identities = identities;
@@ -108,7 +122,13 @@ impl CacheManager {
         if self.observations.is_empty() {
             return Ok(std::iter::once(0..0).collect());
         }
-        upload_batch_ranges(&self.observations, scanner_id, task_id, upload_id)
+        upload_batch_ranges(
+            &self.observations,
+            scanner_id,
+            task_id,
+            self.execution_id,
+            upload_id,
+        )
     }
 
     fn batch_protocol_version(observations: &[ScanObservation]) -> u16 {
@@ -138,6 +158,7 @@ impl CacheManager {
             task_id: self
                 .task_id
                 .ok_or_else(|| ScannerError::Upload("missing task identity".into()))?,
+            execution_id: self.execution_id,
             upload_id: self
                 .upload_id
                 .ok_or_else(|| ScannerError::Upload("missing upload identity".into()))?,
@@ -171,6 +192,7 @@ impl CacheManager {
                 protocol_version: RESULT_PROTOCOL_VERSION,
                 scanner_id,
                 task_id,
+                execution_id: self.execution_id,
                 upload_id,
                 batch_index: 0,
                 is_final: true,
@@ -183,7 +205,13 @@ impl CacheManager {
             });
         }
 
-        let ranges = upload_batch_ranges(&self.observations, scanner_id, task_id, upload_id)?;
+        let ranges = upload_batch_ranges(
+            &self.observations,
+            scanner_id,
+            task_id,
+            self.execution_id,
+            upload_id,
+        )?;
         let batch_count = ranges.len();
         let batches = ranges
             .into_iter()
@@ -195,6 +223,7 @@ impl CacheManager {
                     protocol_version: Self::batch_protocol_version(slice),
                     scanner_id,
                     task_id,
+                    execution_id: self.execution_id,
                     upload_id,
                     batch_index: u32::try_from(index).expect("observation batch index fits in u32"),
                     is_final: index + 1 == batch_count,
@@ -235,6 +264,7 @@ fn upload_batch_ranges(
     observations: &[ScanObservation],
     scanner_id: Uuid,
     task_id: Uuid,
+    execution_id: Option<Uuid>,
     upload_id: Uuid,
 ) -> Result<Vec<std::ops::Range<usize>>, ScannerError> {
     let observation_sizes = observations
@@ -261,6 +291,7 @@ fn upload_batch_ranges(
             protocol_version: RESULT_PROTOCOL_VERSION,
             scanner_id,
             task_id,
+            execution_id,
             upload_id,
             batch_index,
             is_final: false,
@@ -391,6 +422,7 @@ mod tests {
                         protocol_version: batch.protocol_version,
                         scanner_id: batch.scanner_id,
                         task_id: batch.task_id,
+                        execution_id: batch.execution_id,
                         upload_id: batch.upload_id,
                         batch_index: batch.batch_index,
                         is_final: batch.is_final,

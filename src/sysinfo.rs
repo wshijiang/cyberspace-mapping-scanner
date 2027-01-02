@@ -1,4 +1,7 @@
 use crate::error::ScannerError;
+use std::sync::Mutex;
+
+static LAST_CPU_SAMPLE: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SystemInfo {
@@ -8,6 +11,10 @@ pub(crate) struct SystemInfo {
     pub(crate) cpu_cores: u32,
     pub(crate) ram_total_mb: u64,
     pub(crate) uptime_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_usage_pct: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mem_usage_pct: Option<f32>,
 }
 
 impl SystemInfo {
@@ -19,6 +26,8 @@ impl SystemInfo {
             cpu_cores: read_cpu_cores().unwrap_or(0),
             ram_total_mb: read_ram_total().unwrap_or(0),
             uptime_seconds: read_uptime().unwrap_or(0),
+            cpu_usage_pct: read_cpu_usage_pct(),
+            mem_usage_pct: read_mem_usage_pct(),
         })
     }
 
@@ -179,4 +188,52 @@ fn read_uptime() -> Result<u64, ScannerError> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
     Ok(seconds as u64)
+}
+
+fn read_cpu_usage_pct() -> Option<f32> {
+    let content = read_file("/proc/stat").ok()?;
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let fields: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let idle = fields[3].saturating_add(fields.get(4).copied().unwrap_or(0));
+    let total: u64 = fields.iter().copied().sum();
+    let mut guard = LAST_CPU_SAMPLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = guard.replace((total, idle))?;
+    let delta_total = total.saturating_sub(prev.0);
+    let delta_idle = idle.saturating_sub(prev.1);
+    if delta_total == 0 {
+        return None;
+    }
+    let busy = delta_total.saturating_sub(delta_idle);
+    let pct = (busy as f64 / delta_total as f64 * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() as f32 / 10.0)
+}
+
+fn read_mem_usage_pct() -> Option<f32> {
+    let content = read_file("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+        if total_kb.is_some() && avail_kb.is_some() {
+            break;
+        }
+    }
+    let total = total_kb.filter(|&v| v > 0)?;
+    let avail = avail_kb?;
+    let used = total.saturating_sub(avail);
+    let pct = (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() as f32 / 10.0)
 }

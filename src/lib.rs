@@ -36,8 +36,9 @@ use crate::network::{NetworkDetector, SharedNetworkCapabilities};
 use crate::reconnect::{Backoff, ConnectionState, RetryPolicy};
 use crate::runtime_config::{RuntimeConfiguration, RuntimeConfigurationEnvelope};
 use crate::scan::{
-    ScanObservation, ScanOutcome, ScanPlan, ScanRuntimeConfig, run_scan, validate_nuclei_binary,
-    validate_nuclei_templates, validate_scanner_binary, validate_zgrab_binary,
+    MasscanResumeContext, ScanObservation, ScanOutcome, ScanPlan, ScanRuntimeConfig, run_scan,
+    validate_nuclei_binary, validate_nuclei_templates, validate_scanner_binary,
+    validate_zgrab_binary,
 };
 use crate::storage::{StateStore, StoredIdentity};
 use crate::sysinfo::SystemInfo;
@@ -694,6 +695,12 @@ async fn run(cli: Cli, logging_guard: &crate::logging::LoggingGuard) -> Result<(
             ScanLoopConfig {
                 module_registry: module_registry.clone(),
                 scanner_path: &cfg.scanner.scanner_path,
+                work_root: cli
+                    .database
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("masscan-work"),
                 task_url: &task_url,
                 current_task_url: &current_task_url,
                 server_client: &server_client,
@@ -730,7 +737,15 @@ async fn run(cli: Cli, logging_guard: &crate::logging::LoggingGuard) -> Result<(
         pending = cache.has_pending_task(),
         "shutdown preserves durable results for the next lease recovery"
     );
-    if let Err(error) = heartbeat_client.send(active_task.get().await, true).await {
+    if let Err(error) = heartbeat_client
+        .send(
+            active_task.get().await,
+            active_task.execution_id().await,
+            active_task.live_progress().await,
+            true,
+        )
+        .await
+    {
         tracing::warn!(
             event = "FinalHeartbeatFailed",
             operation = "send_final_heartbeat",
@@ -988,7 +1003,21 @@ fn spawn_heartbeat(
                 } else {
                     active_task.get().await
                 };
-            tracing::debug!(?active_task_id, "sending periodic heartbeat");
+            let active_execution_id = if active_task_id.is_some() {
+                active_task.execution_id().await
+            } else {
+                None
+            };
+            let live_progress = if active_task_id.is_some() {
+                active_task.live_progress().await
+            } else {
+                None
+            };
+            tracing::debug!(
+                ?active_task_id,
+                ?active_execution_id,
+                "sending periodic heartbeat"
+            );
             let send_result = if let Some(task_id) = active_task_id {
                 let remaining = active_task
                     .lease_safety_remaining(config.lease_safety_margin)
@@ -999,7 +1028,7 @@ fn spawn_heartbeat(
                     continue;
                 }
                 tokio::select! {
-                    result = client.send(active_task_id, false) => result,
+                    result = client.send(active_task_id, active_execution_id, live_progress, false) => result,
                     _ = sleep(remaining) => {
                         client.reset_connections("lease_safety_deadline_cancelled_heartbeat");
                         active_task.request_lease_lost(task_id).await;
@@ -1009,7 +1038,7 @@ fn spawn_heartbeat(
                 }
             } else {
                 tokio::select! {
-                    result = client.send(None, false) => result,
+                    result = client.send(None, None, None, false) => result,
                     _ = shutdown.changed() => break,
                 }
             };
@@ -1428,7 +1457,11 @@ async fn flush(
         "all cached scan results uploaded"
     );
     if let (Some(store), Some(task_id)) = (&cache.store, cache.task_id) {
-        store.clear_scan_failures(&cache.server_origin, task_id)?;
+        let failure_key = cache.execution_id.unwrap_or(task_id);
+        store.clear_scan_failures(&cache.server_origin, failure_key)?;
+        if failure_key != task_id {
+            store.clear_scan_failures(&cache.server_origin, task_id)?;
+        }
     }
     cache.clear()?;
     Ok(())
@@ -1464,6 +1497,7 @@ async fn flush_with_guards(
 struct ScanLoopConfig<'a> {
     module_registry: Option<modules::registry::Registry>,
     scanner_path: &'a str,
+    work_root: PathBuf,
     task_url: &'a str,
     current_task_url: &'a str,
     server_client: &'a ServerHttpClient,
@@ -1531,12 +1565,19 @@ async fn scan_loop(
                 let recovery_url = pending_upload_recovery_url(
                     config.current_task_url,
                     cached_task_id,
+                    cache.execution_id,
                     cache.upload_id,
                 );
                 match recover_task(config.server_client, &recovery_url).await {
                     Ok(FetchTaskOutcome::Task(task)) if task.task_id == cached_task_id => {
                         fetch_backoff.reset();
-                        active_task.set(task.task_id, task.lease_ttl_ms).await;
+                        active_task
+                            .set_execution(
+                                task.task_id,
+                                task.execution_id.or(cache.execution_id),
+                                task.lease_ttl_ms,
+                            )
+                            .await;
                         tracing::info!(
                             event = "PendingUploadRecovered",
                             task_id = %task.task_id,
@@ -1656,10 +1697,23 @@ async fn scan_loop(
                     if active_task.cancellation_reason() == Some(TaskCancellationReason::Shutdown) {
                         break;
                     }
-                    if active_task.cancellation_reason()
-                        == Some(TaskCancellationReason::ServerRequested)
-                    {
-                        let _ = heartbeat_client.report_cancelled(task_id).await;
+                    if matches!(
+                        active_task.cancellation_reason(),
+                        Some(
+                            TaskCancellationReason::ServerRequested
+                                | TaskCancellationReason::Rebalance
+                        )
+                    ) {
+                        let reason = if active_task.cancellation_reason()
+                            == Some(TaskCancellationReason::Rebalance)
+                        {
+                            Some("rebalance")
+                        } else {
+                            None
+                        };
+                        let _ = heartbeat_client
+                            .report_cancelled(task_id, active_task.execution_id().await, reason)
+                            .await;
                         if let Err(error) = cache.archive("server_cancelled_task") {
                             tracing::error!(%error, "failed to archive cancelled upload");
                             request_failure_stop();
@@ -2092,7 +2146,11 @@ async fn scan_loop(
         // active so one task always runs against one immutable snapshot.
         apply_runtime_configuration(&config.runtime_configuration, cache).await;
         active_task
-            .set(assigned_task.task_id, assigned_task.lease_ttl_ms)
+            .set_execution(
+                assigned_task.task_id,
+                assigned_task.execution_id,
+                assigned_task.lease_ttl_ms,
+            )
             .await;
         // Keep the server's assignment intact for the persisted module pin.
         // Execution targets may shrink after an upgrade, but task identity must
@@ -2221,8 +2279,9 @@ async fn scan_loop(
             environment.checkpoint_key(&assigned_task, &target, &scan_plan)
         } else {
             format!(
-                "{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                "{}|{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
                 assigned_task.task_id,
+                assigned_task.execution_id,
                 target.ip,
                 target.port,
                 target.address_family,
@@ -2237,10 +2296,14 @@ async fn scan_loop(
         if pinned.is_none() && runtime.masscan != Default::default() {
             scan_key.push_str(&format!("|{:?}", runtime.masscan));
         }
+        let execution_identity = assigned_task.execution_id.unwrap_or(assigned_task.task_id);
         let journal = match cache
             .store
             .as_ref()
-            .map(|store| journal::ScanJournal::open(store, &cache.server_origin, scan_key))
+            .map(|store| {
+                journal::ScanJournal::open(store, &cache.server_origin, scan_key)
+                    .map(|j| j.with_execution_id(assigned_task.execution_id))
+            })
             .transpose()
         {
             Ok(journal) => journal,
@@ -2253,7 +2316,7 @@ async fn scan_loop(
         let retry_state = cache
             .store
             .as_ref()
-            .map(|store| store.scan_failures(&cache.server_origin, assigned_task.task_id))
+            .map(|store| store.scan_failures(&cache.server_origin, execution_identity))
             .transpose();
         let (failures, retry_at) = match retry_state {
             Ok(state) => state.unwrap_or_default(),
@@ -2312,11 +2375,35 @@ async fn scan_loop(
         );
 
         let cancel_flag = active_task.cancellation_flag();
+        let preserve_resume = active_task.preserve_resume_flag();
+        let live_progress = active_task.live_progress_handle();
+        let masscan_telemetry = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let work_dir = config.work_root.join(execution_identity.to_string());
+        let default_seed = {
+            let bytes = execution_identity.as_bytes();
+            let raw = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) ^ u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            if raw == 0 { 1 } else { raw }
+        };
+        let masscan_seed = assigned_task
+            .shard
+            .as_ref()
+            .and_then(|s| s.masscan_seed)
+            .unwrap_or(default_seed);
+        let estimated_packets = assigned_task
+            .shard
+            .as_ref()
+            .map_or(0, |s| s.estimated_packets);
         let ipv4_ready = heartbeat_client.can_scan("ipv4").await;
         let ipv6_ready = heartbeat_client.can_scan("ipv6").await;
         let scan_span = tracing::info_span!(
             "scan_task",
             task_id = %assigned_task.task_id,
+            execution_id = ?assigned_task.execution_id,
             scan_profile = %scan_plan.profile,
             address_family = %target.address_family,
         );
@@ -2337,6 +2424,14 @@ async fn scan_loop(
                 dns_resolvers: &assigned_task.dns_resolvers,
                 ipv4_ready,
                 ipv6_ready,
+                resume: MasscanResumeContext {
+                    work_dir: Some(work_dir.clone()),
+                    seed: Some(masscan_seed),
+                    estimated_packets,
+                    preserve_resume: Some(preserve_resume),
+                    live_progress: Some(live_progress),
+                    telemetry: Some(masscan_telemetry.clone()),
+                },
             },
             &scan_plan,
             &target,
@@ -2348,6 +2443,9 @@ async fn scan_loop(
             Ok(ScanOutcome::Completed(results, dns_results)) => (results, dns_results),
             Ok(ScanOutcome::Cancelled) => match active_task.cancellation_reason() {
                 Some(TaskCancellationReason::ServerRequested) => {
+                    if let Some(store) = &cache.store {
+                        let _ = store.clear_checkpoint(&cache.server_origin);
+                    }
                     let reported = report_task_status_with_retry(
                         heartbeat_client,
                         active_task,
@@ -2372,10 +2470,38 @@ async fn scan_loop(
                     }
                     continue;
                 }
+                Some(TaskCancellationReason::Rebalance) => {
+                    if let Some(store) = &cache.store {
+                        let _ = store.clear_checkpoint(&cache.server_origin);
+                    }
+                    let reported = report_task_status_with_retry(
+                        heartbeat_client,
+                        active_task,
+                        assigned_task.task_id,
+                        TaskReport::Rebalanced,
+                        config.retry_policy,
+                        config.lease_safety_margin,
+                    )
+                    .await;
+                    if reported {
+                        tracing::info!(
+                            event = "ScanTaskRebalanced",
+                            task_id = %assigned_task.task_id,
+                            execution_id = ?assigned_task.execution_id,
+                            elapsed_ms = scan_started_at.elapsed().as_millis(),
+                            "scan shard released for rebalancing"
+                        );
+                    }
+                    active_task.clear().await;
+                    if stop_requested() {
+                        return;
+                    }
+                    continue;
+                }
                 Some(TaskCancellationReason::LeaseLost) => {
                     if let Some(store) = &cache.store
                         && let Err(error) =
-                            store.record_scan_failure(&cache.server_origin, assigned_task.task_id)
+                            store.record_scan_failure(&cache.server_origin, execution_identity)
                     {
                         tracing::error!(%error, "failed to persist scan failure");
                         request_failure_stop();
@@ -2401,7 +2527,7 @@ async fn scan_loop(
             Err(e) => {
                 if let Some(store) = &cache.store
                     && let Err(error) =
-                        store.record_scan_failure(&cache.server_origin, assigned_task.task_id)
+                        store.record_scan_failure(&cache.server_origin, execution_identity)
                 {
                     tracing::error!(%error, "failed to persist scan failure");
                     request_failure_stop();
@@ -2487,20 +2613,46 @@ async fn scan_loop(
                 .lease_safety_expired(config.lease_safety_margin + Duration::from_secs(3))
                 .await
         {
-            let performance = performance::collect(
+            let mut performance = performance::collect(
                 &results,
                 &target,
                 scan_started_at.elapsed().as_millis().min(604800000) as u64,
                 &dns_results,
             )
             .await;
+            if let Some(telemetry) = *masscan_telemetry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                performance.port_discovery_ms = Some(telemetry.elapsed_ms);
+                let reported_pps =
+                    if telemetry.measured_pps.is_finite() && telemetry.measured_pps > 0.0 {
+                        telemetry.measured_pps
+                    } else {
+                        telemetry.peak_pps
+                    };
+                if reported_pps.is_finite() && reported_pps > 0.0 {
+                    performance.measured_pps = Some(reported_pps);
+                }
+                if telemetry.estimated_packets > 0 {
+                    performance.estimated_packets = Some(telemetry.estimated_packets);
+                }
+            }
             if active_task.cancellation_reason().is_none() {
                 heartbeat_client
-                    .report_performance(assigned_task.task_id, &performance)
+                    .report_performance(
+                        assigned_task.task_id,
+                        assigned_task.execution_id,
+                        &performance,
+                    )
                     .await;
             }
         }
-        if let Err(error) = cache.begin_task_with_observations(assigned_task.task_id, &results) {
+        if let Err(error) = cache.begin_execution_with_observations(
+            assigned_task.task_id,
+            assigned_task.execution_id,
+            &results,
+        ) {
             tracing::error!(
                 event = "ResultCacheBindFailed",
                 operation = "cache_task_results",
@@ -2543,12 +2695,19 @@ async fn scan_loop(
                 continue;
             }
             Some(TaskCancellationReason::Shutdown) => return,
-            Some(TaskCancellationReason::ServerRequested) => {
+            Some(TaskCancellationReason::ServerRequested | TaskCancellationReason::Rebalance) => {
+                let report = if active_task.cancellation_reason()
+                    == Some(TaskCancellationReason::Rebalance)
+                {
+                    TaskReport::Rebalanced
+                } else {
+                    TaskReport::Cancelled
+                };
                 let _ = report_task_status_with_retry(
                     heartbeat_client,
                     active_task,
                     assigned_task.task_id,
-                    TaskReport::Cancelled,
+                    report,
                     config.retry_policy,
                     config.lease_safety_margin,
                 )
@@ -2593,14 +2752,17 @@ async fn scan_loop(
 fn pending_upload_recovery_url(
     current_task_url: &str,
     task_id: Uuid,
+    execution_id: Option<Uuid>,
     upload_id: Option<Uuid>,
 ) -> String {
-    match upload_id {
-        Some(upload_id) => {
-            format!("{current_task_url}&taskid={task_id}&uploadid={upload_id}")
-        }
-        None => format!("{current_task_url}&taskid={task_id}"),
+    let mut url = format!("{current_task_url}&taskid={task_id}");
+    if let Some(execution_id) = execution_id {
+        url.push_str(&format!("&executionid={execution_id}"));
     }
+    if let Some(upload_id) = upload_id {
+        url.push_str(&format!("&uploadid={upload_id}"));
+    }
+    url
 }
 
 #[cfg(test)]
@@ -2617,6 +2779,7 @@ mod recovery_url_tests {
             pending_upload_recovery_url(
                 "https://scanner.example/api/task/current?scannerid=scanner",
                 task_id,
+                None,
                 Some(upload_id),
             ),
             "https://scanner.example/api/task/current?scannerid=scanner&taskid=019c0000-0000-7000-8000-000000000001&uploadid=019c0000-0000-7000-8000-000000000002"
@@ -2662,6 +2825,7 @@ enum TaskReport<'a> {
     RouteFailure(&'a str),
     TerminalFailure(&'a str),
     Cancelled,
+    Rebalanced,
 }
 
 async fn report_task_status_with_retry(
@@ -2687,16 +2851,28 @@ async fn report_task_status_with_retry(
             active_task.request_lease_lost(task_id).await;
             return false;
         }
+        let execution_id = active_task.execution_id().await;
         let report_future = async {
             match report {
-                TaskReport::Failure(message) => client.report_failure(task_id, message).await,
+                TaskReport::Failure(message) => {
+                    client.report_failure(task_id, execution_id, message).await
+                }
                 TaskReport::RouteFailure(message) => {
-                    client.report_route_failure(task_id, message).await
+                    client
+                        .report_route_failure(task_id, execution_id, message)
+                        .await
                 }
                 TaskReport::TerminalFailure(message) => {
-                    client.report_terminal_failure(task_id, message).await
+                    client
+                        .report_terminal_failure(task_id, execution_id, message)
+                        .await
                 }
-                TaskReport::Cancelled => client.report_cancelled(task_id).await,
+                TaskReport::Cancelled => client.report_cancelled(task_id, execution_id, None).await,
+                TaskReport::Rebalanced => {
+                    client
+                        .report_cancelled(task_id, execution_id, Some("rebalance"))
+                        .await
+                }
             }
         };
         let mut shutdown = shutdown_receiver();

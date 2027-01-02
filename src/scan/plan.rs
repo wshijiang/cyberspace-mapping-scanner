@@ -145,6 +145,8 @@ pub(crate) struct ScanCapabilities {
     pub(crate) stages: Vec<&'static str>,
     pub(crate) explicit_dns_resolvers: bool,
     pub(crate) http_sni_host: bool,
+    pub(crate) supports_sharding: bool,
+    pub(crate) supports_masscan_resume: bool,
     pub(crate) max_service_probes: usize,
     pub(crate) max_supported_service_probes: usize,
     pub(crate) service_protocols: Vec<&'static str>,
@@ -186,6 +188,8 @@ impl ScanCapabilities {
             stages,
             explicit_dns_resolvers: dns.enabled,
             http_sni_host: service.enabled,
+            supports_sharding: true,
+            supports_masscan_resume: true,
             max_supported_service_probes: super::MAX_SERVICE_PROBES,
             max_service_probes: if service.enabled {
                 service.max_probes_per_endpoint
