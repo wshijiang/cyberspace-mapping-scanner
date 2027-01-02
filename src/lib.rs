@@ -1457,7 +1457,11 @@ async fn flush(
         "all cached scan results uploaded"
     );
     if let (Some(store), Some(task_id)) = (&cache.store, cache.task_id) {
-        store.clear_scan_failures(&cache.server_origin, task_id)?;
+        let failure_key = cache.execution_id.unwrap_or(task_id);
+        store.clear_scan_failures(&cache.server_origin, failure_key)?;
+        if failure_key != task_id {
+            store.clear_scan_failures(&cache.server_origin, task_id)?;
+        }
     }
     cache.clear()?;
     Ok(())
@@ -2292,10 +2296,14 @@ async fn scan_loop(
         if pinned.is_none() && runtime.masscan != Default::default() {
             scan_key.push_str(&format!("|{:?}", runtime.masscan));
         }
+        let execution_identity = assigned_task.execution_id.unwrap_or(assigned_task.task_id);
         let journal = match cache
             .store
             .as_ref()
-            .map(|store| journal::ScanJournal::open(store, &cache.server_origin, scan_key))
+            .map(|store| {
+                journal::ScanJournal::open(store, &cache.server_origin, scan_key)
+                    .map(|j| j.with_execution_id(assigned_task.execution_id))
+            })
             .transpose()
         {
             Ok(journal) => journal,
@@ -2308,7 +2316,7 @@ async fn scan_loop(
         let retry_state = cache
             .store
             .as_ref()
-            .map(|store| store.scan_failures(&cache.server_origin, assigned_task.task_id))
+            .map(|store| store.scan_failures(&cache.server_origin, execution_identity))
             .transpose();
         let (failures, retry_at) = match retry_state {
             Ok(state) => state.unwrap_or_default(),
@@ -2370,7 +2378,6 @@ async fn scan_loop(
         let preserve_resume = active_task.preserve_resume_flag();
         let live_progress = active_task.live_progress_handle();
         let masscan_telemetry = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let execution_identity = assigned_task.execution_id.unwrap_or(assigned_task.task_id);
         let work_dir = config.work_root.join(execution_identity.to_string());
         let default_seed = {
             let bytes = execution_identity.as_bytes();
@@ -2494,7 +2501,7 @@ async fn scan_loop(
                 Some(TaskCancellationReason::LeaseLost) => {
                     if let Some(store) = &cache.store
                         && let Err(error) =
-                            store.record_scan_failure(&cache.server_origin, assigned_task.task_id)
+                            store.record_scan_failure(&cache.server_origin, execution_identity)
                     {
                         tracing::error!(%error, "failed to persist scan failure");
                         request_failure_stop();
@@ -2520,7 +2527,7 @@ async fn scan_loop(
             Err(e) => {
                 if let Some(store) = &cache.store
                     && let Err(error) =
-                        store.record_scan_failure(&cache.server_origin, assigned_task.task_id)
+                        store.record_scan_failure(&cache.server_origin, execution_identity)
                 {
                     tracing::error!(%error, "failed to persist scan failure");
                     request_failure_stop();

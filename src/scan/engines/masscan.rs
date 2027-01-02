@@ -31,6 +31,7 @@ pub(crate) struct MasscanTelemetry {
 
 #[derive(Default)]
 pub(crate) struct MasscanRunOptions<'a> {
+    pub(crate) stage_index: usize,
     pub(crate) work_dir: Option<&'a Path>,
     pub(crate) seed: Option<u64>,
     pub(crate) resume_index: u64,
@@ -177,10 +178,27 @@ pub(crate) async fn run_with_options<'j>(
     config: &MasscanConfig,
     target: &TargetParams,
     options: MasscanRunOptions<'_>,
+    journal: Option<&mut ScanJournal<'j>>,
+    cancel_requested: &AtomicBool,
+) -> Result<ResumableEngineOutcome, ScannerError> {
+    let live_progress_cleanup = options.live_progress.clone();
+    let result =
+        run_with_options_inner(path, config, target, options, journal, cancel_requested).await;
+    if let Some(slot) = live_progress_cleanup {
+        *slot.write().await = None;
+    }
+    result
+}
+
+async fn run_with_options_inner<'j>(
+    path: &str,
+    config: &MasscanConfig,
+    target: &TargetParams,
+    options: MasscanRunOptions<'_>,
     mut journal: Option<&mut ScanJournal<'j>>,
     cancel_requested: &AtomicBool,
 ) -> Result<ResumableEngineOutcome, ScannerError> {
-    if cancel_requested.load(Ordering::Relaxed) {
+    if cancel_requested.load(Ordering::Acquire) {
         return Ok(ResumableEngineOutcome::Cancelled);
     }
     let estimated_packets = if options.estimated_packets > 0 {
@@ -267,6 +285,7 @@ pub(crate) async fn run_with_options<'j>(
                     &mut observations,
                     StdoutFlushContext {
                         journal: journal.as_deref_mut(),
+                        stage_index: options.stage_index,
                         seed: options.seed.filter(|_| resume_enabled),
                         base_resume_index: options.resume_index,
                         estimated_packets,
@@ -318,16 +337,72 @@ pub(crate) async fn run_with_options<'j>(
         && options
             .preserve_resume
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
 
     let outcome = if matches!(outcome, ProcessOutcome::Exited(_)) {
         outcome
+    } else if should_preserve_resume {
+        // Drain stdout and stderr concurrently with SIGINT graceful pause so masscan
+        // cannot block on a full stdout pipe and final discovered ports are preserved.
+        let pause_drain_timeout = GRACEFUL_PAUSE_TIMEOUT + CLEANUP_TIMEOUT;
+        let stdout_status = live_status.clone();
+        let (cleanup, stdout_drain, stderr_drain) = tokio::join!(
+            graceful_pause_child(&mut child),
+            timeout(
+                pause_drain_timeout,
+                collect_stdout_resumable(
+                    &mut reader,
+                    config.output_mode,
+                    &mut observations,
+                    StdoutFlushContext {
+                        journal: None,
+                        stage_index: options.stage_index,
+                        seed: None,
+                        base_resume_index: options.resume_index,
+                        estimated_packets,
+                        started_at,
+                        initial_elapsed_ms: options.initial_elapsed_ms,
+                        live_status: stdout_status,
+                        next_chunk: &mut next_chunk,
+                        flushed_len: &mut flushed_len,
+                    },
+                ),
+            ),
+            timeout(
+                pause_drain_timeout,
+                collect_stderr_with_status(
+                    &mut stderr,
+                    &mut stderr_output,
+                    live_status.clone(),
+                    None,
+                    estimated_packets,
+                    options.resume_index,
+                ),
+            ),
+        );
+        if !matches!(stdout_drain, Ok(Ok(()))) {
+            tracing::warn!(
+                event = "MasscanStdoutDrainIncomplete",
+                "masscan stdout drain during graceful pause did not finish cleanly"
+            );
+        }
+        if !matches!(stderr_drain, Ok(Ok(()))) {
+            stderr_output.truncated = true;
+            tracing::warn!(
+                event = "MasscanStderrDrainIncomplete",
+                "masscan stderr cleanup did not finish"
+            );
+        }
+        match cleanup {
+            Ok(()) => outcome,
+            Err(detail) => ProcessOutcome::Failed(ProcessFailure {
+                stage: "cleanup",
+                code: "masscan_cleanup_failed",
+                detail,
+            }),
+        }
     } else {
-        let cleanup = if should_preserve_resume {
-            graceful_pause_child(&mut child).await
-        } else {
-            stop_child(&mut child).await
-        };
+        let cleanup = stop_child(&mut child).await;
         // A descendant retaining stderr must not block cancellation indefinitely.
         let drain = timeout(
             CLEANUP_TIMEOUT,
@@ -389,6 +464,7 @@ pub(crate) async fn run_with_options<'j>(
                         .initial_elapsed_ms
                         .saturating_add(started_at.elapsed().as_millis() as u64);
                     if let Err(error) = j.save_masscan_progress(
+                        options.stage_index,
                         next_chunk,
                         elapsed_ms,
                         saved_seed,
@@ -460,6 +536,9 @@ pub(crate) async fn run_with_options<'j>(
         "port discovery finished"
     );
     if let Some(error) = failure {
+        if let Some(work_dir) = options.work_dir {
+            let _ = std::fs::remove_dir_all(work_dir);
+        }
         let stderr_text = stderr_output.text();
         let detail = if stderr_text.trim().is_empty() {
             error.detail
@@ -484,7 +563,7 @@ pub(crate) async fn run_with_options<'j>(
         let _ = std::fs::remove_dir_all(work_dir);
     }
     // A lease can be revoked just as the process/readers finish.
-    if cancel_requested.load(Ordering::Relaxed) {
+    if cancel_requested.load(Ordering::Acquire) {
         return Ok(ResumableEngineOutcome::Cancelled);
     }
     Ok(ResumableEngineOutcome::Completed(
@@ -498,6 +577,18 @@ pub(crate) async fn run_with_options<'j>(
     ))
 }
 
+fn resolve_scanner_program(path: &str, work_dir: Option<&Path>) -> PathBuf {
+    let candidate = Path::new(path);
+    if work_dir.is_some()
+        && is_explicit_path(candidate)
+        && candidate.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(candidate);
+    }
+    candidate.to_path_buf()
+}
+
 fn scanner_command_with_resume(
     path: &str,
     config: &MasscanConfig,
@@ -506,7 +597,8 @@ fn scanner_command_with_resume(
     seed: Option<u64>,
     resume_index: u64,
 ) -> Command {
-    let mut command = Command::new(path);
+    let program = resolve_scanner_program(path, work_dir);
+    let mut command = Command::new(program);
     command
         .arg(&target.ip)
         .args(["-p", &target.port])
@@ -549,7 +641,7 @@ enum ProcessOutcome {
 }
 
 async fn wait_for_cancellation(cancel_requested: &AtomicBool) {
-    while !cancel_requested.load(Ordering::Relaxed) {
+    while !cancel_requested.load(Ordering::Acquire) {
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -636,6 +728,7 @@ impl CollectedPorts {
 
 struct StdoutFlushContext<'a, 'j> {
     journal: Option<&'a mut ScanJournal<'j>>,
+    stage_index: usize,
     seed: Option<u64>,
     base_resume_index: u64,
     estimated_packets: u64,
@@ -696,6 +789,7 @@ async fn collect_stdout_resumable<R: AsyncBufRead + Unpin>(
                         .initial_elapsed_ms
                         .saturating_add(flush.started_at.elapsed().as_millis() as u64);
                     if let Err(error) = journal.save_masscan_progress(
+                        flush.stage_index,
                         *flush.next_chunk,
                         elapsed_ms,
                         seed,
@@ -777,7 +871,7 @@ async fn collect_stderr_with_status(
 ) -> Result<(), ProcessFailure> {
     let mut chunk = [0u8; 8192];
     let mut line_buf = Vec::new();
-    let mut last_publish = Instant::now() - Duration::from_secs(5);
+    let mut last_publish: Option<Instant> = None;
     loop {
         let count = stderr
             .read(&mut chunk)
@@ -835,16 +929,19 @@ async fn process_stderr_line(
     live_progress: Option<&Arc<RwLock<Option<LiveScanProgress>>>>,
     estimated_packets: u64,
     base_resume_index: u64,
-    last_publish: &mut Instant,
+    last_publish: &mut Option<Instant>,
     force_publish: bool,
 ) {
     let text = String::from_utf8_lossy(raw);
     if let Some((pps, done_pct)) = parse_masscan_status_line(&text) {
-        let (peak_pps, safe_idx) = {
+        let waiting = text.contains("waiting ");
+        let (reported_pps, peak_pps, safe_idx) = {
             let mut guard = live_status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.measured_pps = pps;
+            if !waiting || pps > 0.0 {
+                guard.measured_pps = pps;
+            }
             if pps > guard.peak_pps {
                 guard.peak_pps = pps;
             }
@@ -852,22 +949,28 @@ async fn process_stderr_line(
                 guard.done_pct = done_pct;
             }
             (
+                guard.measured_pps,
                 guard.peak_pps,
                 safe_resume_index(estimated_packets, guard.done_pct, base_resume_index),
             )
         };
+        let due = last_publish.is_none_or(|prev| prev.elapsed() >= Duration::from_secs(1));
         if let Some(progress_slot) = live_progress
-            && (force_publish || last_publish.elapsed() >= Duration::from_secs(1))
+            && (force_publish || due)
         {
             *progress_slot.write().await = Some(LiveScanProgress {
-                stage: "port_discovery",
-                measured_pps: pps,
+                stage: if waiting {
+                    "port_discovery_wait"
+                } else {
+                    "port_discovery"
+                },
+                measured_pps: reported_pps,
                 peak_pps,
                 done_pct,
                 resume_index: safe_idx,
                 estimated_packets,
             });
-            *last_publish = Instant::now();
+            *last_publish = Some(Instant::now());
         }
         return;
     }
@@ -1789,6 +1892,7 @@ while true; do sleep 1; done
             &standard_config(),
             &target,
             MasscanRunOptions {
+                stage_index: 0,
                 work_dir: Some(&work_dir),
                 seed: Some(777777),
                 resume_index: 0,
@@ -1806,6 +1910,7 @@ while true; do sleep 1; done
         .unwrap();
         trigger.await.unwrap();
         assert!(matches!(first, ResumableEngineOutcome::Cancelled));
+        assert!(progress.read().await.is_none());
 
         let loaded = store.load_checkpoint("origin", &scan_key).unwrap().unwrap();
         assert_eq!(loaded.masscan_seed, Some(777777));
@@ -1826,6 +1931,7 @@ while true; do sleep 1; done
             &standard_config(),
             &target,
             MasscanRunOptions {
+                stage_index: 0,
                 work_dir: Some(&work_dir),
                 seed: loaded.masscan_seed,
                 resume_index: loaded.masscan_resume_index,
@@ -1834,7 +1940,7 @@ while true; do sleep 1; done
                 initial_chunk: loaded.chunk + 1,
                 initial_elapsed_ms: loaded.elapsed_ms,
                 preserve_resume: None,
-                live_progress: Some(progress),
+                live_progress: Some(progress.clone()),
             },
             Some(&mut journal2),
             &AtomicBool::new(false),
@@ -1844,6 +1950,7 @@ while true; do sleep 1; done
         let ResumableEngineOutcome::Completed(ports, telemetry) = second else {
             panic!("resumed scan must complete");
         };
+        assert!(progress.read().await.is_none());
         assert_eq!(ports.len(), 2);
         assert!(ports.iter().any(|p| p.port == 80));
         assert!(ports.iter().any(|p| p.port == 443));
@@ -1853,5 +1960,61 @@ while true; do sleep 1; done
         drop(store);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("sqlite3.lock"));
+    }
+
+    #[test]
+    fn resolve_scanner_program_absolutizes_relative_explicit_path_with_work_dir() {
+        let work_dir = Path::new("/tmp/masscan-work");
+        let resolved = resolve_scanner_program("./bin/masscan", Some(work_dir));
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("bin/masscan"));
+
+        let bare = resolve_scanner_program("masscan", Some(work_dir));
+        assert_eq!(bare, PathBuf::from("masscan"));
+
+        let abs = resolve_scanner_program("/usr/bin/masscan", Some(work_dir));
+        assert_eq!(abs, PathBuf::from("/usr/bin/masscan"));
+    }
+
+    #[tokio::test]
+    async fn process_stderr_line_marks_wait_phase_without_zeroing_pps() {
+        let mut capture = StderrCapture::default();
+        let live_status = Arc::new(Mutex::new(LiveStatus::default()));
+        let progress = Arc::new(RwLock::new(None));
+        let mut last_publish = None;
+
+        process_stderr_line(
+            b"rate: 150.00-kpps, 50.00% done,   0:00:05 remaining, found=10",
+            &mut capture,
+            &live_status,
+            Some(&progress),
+            10_000,
+            0,
+            &mut last_publish,
+            true,
+        )
+        .await;
+        {
+            let p = progress.read().await.clone().unwrap();
+            assert_eq!(p.stage, "port_discovery");
+            assert!((p.measured_pps - 150_000.0).abs() < 1.0);
+        }
+
+        process_stderr_line(
+            b"rate:  0.00-kpps, 100.00% done, waiting 5-secs, found=10",
+            &mut capture,
+            &live_status,
+            Some(&progress),
+            10_000,
+            0,
+            &mut last_publish,
+            true,
+        )
+        .await;
+        {
+            let p = progress.read().await.clone().unwrap();
+            assert_eq!(p.stage, "port_discovery_wait");
+            assert!((p.measured_pps - 150_000.0).abs() < 1.0);
+        }
     }
 }

@@ -17,6 +17,7 @@ pub(crate) struct ScanJournal<'a> {
     backend: Backend<'a>,
     pub(crate) origin: &'a str,
     pub(crate) key: String,
+    pub(crate) execution_id: Option<uuid::Uuid>,
     pub(crate) state: Checkpoint,
 }
 
@@ -47,8 +48,14 @@ impl<'a> ScanJournal<'a> {
             backend: Backend::Local(store),
             origin,
             key,
+            execution_id: None,
             state,
         })
+    }
+
+    pub(crate) fn with_execution_id(mut self, execution_id: Option<uuid::Uuid>) -> Self {
+        self.execution_id = execution_id;
+        self
     }
 
     pub(crate) fn remote(sink: &'a dyn CheckpointSink, state: Checkpoint) -> Self {
@@ -56,6 +63,7 @@ impl<'a> ScanJournal<'a> {
             backend: Backend::Remote(sink),
             origin: "",
             key: String::new(),
+            execution_id: None,
             state,
         }
     }
@@ -75,9 +83,10 @@ impl<'a> ScanJournal<'a> {
         observations: Option<&[ScanObservation]>,
     ) -> Result<(), ScannerError> {
         match self.backend {
-            Backend::Local(store) => store.save_checkpoint(
+            Backend::Local(store) => store.save_checkpoint_with_execution(
                 self.origin,
                 &self.key,
+                self.execution_id,
                 stage,
                 chunk,
                 elapsed_ms,
@@ -93,6 +102,7 @@ impl<'a> ScanJournal<'a> {
 
     pub(crate) fn save_masscan_progress(
         &mut self,
+        stage: usize,
         chunk: usize,
         elapsed_ms: u64,
         masscan_seed: u64,
@@ -103,15 +113,17 @@ impl<'a> ScanJournal<'a> {
             Backend::Local(store) => store.save_masscan_checkpoint(
                 self.origin,
                 &self.key,
+                self.execution_id,
+                stage,
                 chunk,
                 elapsed_ms,
                 masscan_seed,
                 masscan_resume_index,
                 observations,
             )?,
-            Backend::Remote(sink) => sink.save(0, chunk, elapsed_ms, observations)?,
+            Backend::Remote(sink) => sink.save(stage, chunk, elapsed_ms, observations)?,
         }
-        self.state.stage = 0;
+        self.state.stage = stage;
         self.state.chunk = chunk;
         self.state.elapsed_ms = elapsed_ms;
         self.state.masscan_seed = Some(masscan_seed);

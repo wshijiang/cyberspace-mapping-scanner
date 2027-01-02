@@ -289,11 +289,21 @@ impl ActiveTask {
             reason,
             TaskCancellationReason::Shutdown | TaskCancellationReason::LeaseLost
         );
-        self.preserve_resume
-            .store(should_preserve, Ordering::Relaxed);
-        self.cancellation_reason
-            .store(reason.code(), Ordering::Relaxed);
-        self.cancel_requested.store(true, Ordering::Relaxed);
+        let first = self
+            .cancellation_reason
+            .compare_exchange(0, reason.code(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if first {
+            self.preserve_resume
+                .store(should_preserve, Ordering::Release);
+        } else if !should_preserve {
+            // ServerRequested / Rebalance must always clear preserve_resume even if
+            // a concurrent Shutdown or LeaseLost set it first.
+            self.preserve_resume.store(false, Ordering::Release);
+            self.cancellation_reason
+                .store(reason.code(), Ordering::Release);
+        }
+        self.cancel_requested.store(true, Ordering::Release);
         self.lease_changed.notify_waiters();
     }
 }

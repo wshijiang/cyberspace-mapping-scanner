@@ -205,11 +205,20 @@ impl StateStore {
         origin: &str,
         key: &str,
     ) -> Result<Option<crate::journal::Checkpoint>, ScannerError> {
-        type CheckpointRow = (String, usize, usize, u64, Option<i64>, Option<i64>, i64);
+        type CheckpointRow = (
+            String,
+            Option<String>,
+            usize,
+            usize,
+            u64,
+            Option<i64>,
+            Option<i64>,
+            i64,
+        );
         let header: Option<CheckpointRow> = self
             .connection
             .query_row(
-                "SELECT scan_key, stage, chunk, elapsed_ms, running_since_ms, masscan_seed, masscan_resume_index FROM scan_checkpoint WHERE server_origin=?1",
+                "SELECT scan_key, execution_id, stage, chunk, elapsed_ms, running_since_ms, masscan_seed, masscan_resume_index FROM scan_checkpoint WHERE server_origin=?1",
                 [origin],
                 |r| {
                     Ok((
@@ -220,12 +229,14 @@ impl StateStore {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
         let Some((
             stored_key,
+            stored_execution_id,
             stage,
             chunk,
             mut elapsed_ms,
@@ -248,10 +259,14 @@ impl StateStore {
                     .saturating_sub(since)
                     .max(0) as u64,
             );
+            let failure_key = stored_execution_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| key.split('|').next().unwrap_or_default());
             let transaction = self.connection.unchecked_transaction()?;
             transaction.execute("UPDATE scan_checkpoint SET elapsed_ms=?2,running_since_ms=NULL WHERE server_origin=?1", params![origin,elapsed_ms])?;
             transaction.execute("INSERT INTO scan_retry(server_origin,task_id,failures,retry_at_ms) VALUES (?1,?2,1,0) ON CONFLICT(server_origin,task_id) DO UPDATE SET failures=failures+1",
-                params![origin,key.split('|').next().unwrap_or_default()])?;
+                params![origin,failure_key])?;
             transaction.commit()?;
         }
         let mut statement = self.connection.prepare(
@@ -272,10 +287,25 @@ impl StateStore {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn save_checkpoint(
         &self,
         origin: &str,
         key: &str,
+        stage: usize,
+        chunk: usize,
+        elapsed_ms: u64,
+        part: Option<&[ScanObservation]>,
+    ) -> Result<(), ScannerError> {
+        self.save_checkpoint_with_execution(origin, key, None, stage, chunk, elapsed_ms, part)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_checkpoint_with_execution(
+        &self,
+        origin: &str,
+        key: &str,
+        execution_id: Option<Uuid>,
         stage: usize,
         chunk: usize,
         elapsed_ms: u64,
@@ -286,8 +316,16 @@ impl StateStore {
             "DELETE FROM scan_checkpoint WHERE server_origin=?1 AND scan_key<>?2",
             params![origin, key],
         )?;
-        transaction.execute("INSERT INTO scan_checkpoint(server_origin, scan_key, stage, chunk, elapsed_ms) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(server_origin) DO UPDATE SET stage=excluded.stage,chunk=excluded.chunk,elapsed_ms=excluded.elapsed_ms,running_since_ms=NULL",
-            params![origin,key,stage,chunk,elapsed_ms])?;
+        let exec_id = execution_id.map(|id| id.to_string());
+        transaction.execute(
+            "INSERT INTO scan_checkpoint(server_origin, scan_key, execution_id, stage, chunk, elapsed_ms) \
+             VALUES (?1,?2,?3,?4,?5,?6) \
+             ON CONFLICT(server_origin) DO UPDATE SET \
+             execution_id=COALESCE(excluded.execution_id, scan_checkpoint.execution_id), \
+             stage=excluded.stage, chunk=excluded.chunk, elapsed_ms=excluded.elapsed_ms, \
+             running_since_ms=NULL",
+            params![origin, key, exec_id, stage, chunk, elapsed_ms],
+        )?;
         if let Some(part) = part {
             if chunk == 0 && stage > 0 {
                 // Completing a stage replaces its incremental blocks with one
@@ -305,6 +343,8 @@ impl StateStore {
         &self,
         origin: &str,
         key: &str,
+        execution_id: Option<Uuid>,
+        stage: usize,
         chunk: usize,
         elapsed_ms: u64,
         masscan_seed: u64,
@@ -316,23 +356,25 @@ impl StateStore {
             "DELETE FROM scan_checkpoint WHERE server_origin=?1 AND scan_key<>?2",
             params![origin, key],
         )?;
+        let exec_id = execution_id.map(|id| id.to_string());
         let seed_i64 = masscan_seed as i64;
         let resume_i64 = i64::try_from(masscan_resume_index).unwrap_or(i64::MAX);
         transaction.execute(
-            "INSERT INTO scan_checkpoint(server_origin, scan_key, stage, chunk, elapsed_ms, masscan_seed, masscan_resume_index) \
-             VALUES (?1,?2,0,?3,?4,?5,?6) \
+            "INSERT INTO scan_checkpoint(server_origin, scan_key, execution_id, stage, chunk, elapsed_ms, masscan_seed, masscan_resume_index) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8) \
              ON CONFLICT(server_origin) DO UPDATE SET \
-             stage=0, chunk=excluded.chunk, elapsed_ms=excluded.elapsed_ms, \
+             execution_id=COALESCE(excluded.execution_id, scan_checkpoint.execution_id), \
+             stage=excluded.stage, chunk=excluded.chunk, elapsed_ms=excluded.elapsed_ms, \
              masscan_seed=excluded.masscan_seed, masscan_resume_index=excluded.masscan_resume_index, \
              running_since_ms=NULL",
-            params![origin, key, chunk, elapsed_ms, seed_i64, resume_i64],
+            params![origin, key, exec_id, stage, chunk, elapsed_ms, seed_i64, resume_i64],
         )?;
         if let Some(part) = part
             && !part.is_empty()
         {
             transaction.execute(
-                "INSERT OR REPLACE INTO scan_checkpoint_part(server_origin,stage,chunk,payload) VALUES (?1,0,?2,?3)",
-                params![origin, chunk, serde_json::to_vec(part)?],
+                "INSERT OR REPLACE INTO scan_checkpoint_part(server_origin,stage,chunk,payload) VALUES (?1,?2,?3,?4)",
+                params![origin, stage, chunk, serde_json::to_vec(part)?],
             )?;
         }
         transaction.commit()?;
@@ -975,6 +1017,47 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn masscan_checkpoint_preserves_nonzero_stage_and_execution_id_retry_key() {
+        let path = database_path();
+        let task = Uuid::now_v7();
+        let exec = Uuid::now_v7();
+        let key = format!("{task}|{exec}|dns_ports");
+        let store = StateStore::open(path.clone()).unwrap();
+        let port = ScanObservation::Port(crate::scan::PortObservation {
+            ip: "198.51.100.10".to_owned(),
+            port: 443,
+            protocol: "tcp".to_owned(),
+            state: "open".to_owned(),
+            source: "masscan".to_owned(),
+            observed_at: 1_700_000_000,
+        });
+        store
+            .save_masscan_checkpoint(
+                "origin",
+                &key,
+                Some(exec),
+                1,
+                2,
+                500,
+                999,
+                1234,
+                Some(&[port]),
+            )
+            .unwrap();
+        store.start_checkpoint_block("origin").unwrap();
+        let loaded = store.load_checkpoint("origin", &key).unwrap().unwrap();
+        assert_eq!(loaded.stage, 1);
+        assert_eq!(loaded.chunk, 2);
+        assert_eq!(loaded.masscan_seed, Some(999));
+        assert_eq!(loaded.masscan_resume_index, 1234);
+        assert_eq!(loaded.observations.len(), 1);
+        assert_eq!(store.scan_failures("origin", exec).unwrap().0, 1);
+        assert_eq!(store.scan_failures("origin", task).unwrap().0, 0);
         drop(store);
         std::fs::remove_file(path).unwrap();
     }

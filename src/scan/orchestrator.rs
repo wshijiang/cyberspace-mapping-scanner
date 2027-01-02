@@ -204,6 +204,8 @@ pub(crate) async fn run_scan(
                         &mut config,
                         &port_target,
                         seed_ports,
+                        stage_index,
+                        resumed_stage == stage_index,
                         single_target,
                         cancel_requested,
                     )
@@ -631,6 +633,8 @@ async fn run_ports(
     config: &mut ScanRuntimeConfig<'_>,
     target: &TargetParams,
     initial_ports: Vec<crate::scan::PortObservation>,
+    stage_index: usize,
+    resuming_this_stage: bool,
     allow_resume: bool,
     cancel: &AtomicBool,
 ) -> Result<masscan::EngineOutcome, ScannerError> {
@@ -639,13 +643,19 @@ async fn run_ports(
             && config.masscan.output_mode == crate::types::MasscanOutputMode::StandardList
             && (config.resume.work_dir.is_some() || config.resume.seed.is_some());
         let (seed, resume_index, initial_chunk, initial_elapsed_ms) = if use_resume {
-            let ckpt_seed = config.journal.as_ref().and_then(|j| j.state.masscan_seed);
-            let ckpt_resume = config
-                .journal
-                .as_ref()
-                .map_or(0, |j| j.state.masscan_resume_index);
-            let ckpt_chunk = config.journal.as_ref().map_or(0, |j| j.state.chunk);
-            let ckpt_elapsed = config.journal.as_ref().map_or(0, |j| j.state.elapsed_ms);
+            let (ckpt_seed, ckpt_resume, ckpt_chunk, ckpt_elapsed) = if resuming_this_stage {
+                (
+                    config.journal.as_ref().and_then(|j| j.state.masscan_seed),
+                    config
+                        .journal
+                        .as_ref()
+                        .map_or(0, |j| j.state.masscan_resume_index),
+                    config.journal.as_ref().map_or(0, |j| j.state.chunk),
+                    config.journal.as_ref().map_or(0, |j| j.state.elapsed_ms),
+                )
+            } else {
+                (None, 0, 0, 0)
+            };
             (
                 ckpt_seed.or(config.resume.seed),
                 ckpt_resume,
@@ -657,6 +667,7 @@ async fn run_ports(
         };
         let options = masscan::MasscanRunOptions {
             work_dir: config.resume.work_dir.as_deref(),
+            stage_index,
             seed,
             resume_index,
             estimated_packets: config.resume.estimated_packets,
