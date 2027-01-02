@@ -25,6 +25,7 @@ pub(crate) enum TaskCancellationReason {
     ServerRequested,
     LeaseLost,
     Shutdown,
+    Rebalance,
 }
 
 impl TaskCancellationReason {
@@ -33,6 +34,7 @@ impl TaskCancellationReason {
             Self::ServerRequested => 1,
             Self::LeaseLost => 2,
             Self::Shutdown => 3,
+            Self::Rebalance => 4,
         }
     }
 
@@ -41,15 +43,29 @@ impl TaskCancellationReason {
             1 => Some(Self::ServerRequested),
             2 => Some(Self::LeaseLost),
             3 => Some(Self::Shutdown),
+            4 => Some(Self::Rebalance),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LiveScanProgress {
+    pub(crate) stage: &'static str,
+    pub(crate) measured_pps: f64,
+    pub(crate) peak_pps: f64,
+    pub(crate) done_pct: f32,
+    pub(crate) resume_index: u64,
+    pub(crate) estimated_packets: u64,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ActiveTask {
     current: Arc<RwLock<Option<Uuid>>>,
+    current_execution: Arc<RwLock<Option<Uuid>>>,
+    live_progress: Arc<RwLock<Option<LiveScanProgress>>>,
     cancel_requested: Arc<AtomicBool>,
+    preserve_resume: Arc<AtomicBool>,
     cancellation_reason: Arc<AtomicU8>,
     lease_deadline: Arc<RwLock<Option<Instant>>>,
     lease_ttl_ms: Arc<AtomicU64>,
@@ -61,32 +77,84 @@ impl ActiveTask {
         *self.current.read().await
     }
 
+    pub(crate) async fn execution_id(&self) -> Option<Uuid> {
+        *self.current_execution.read().await
+    }
+
+    pub(crate) fn live_progress_handle(&self) -> Arc<RwLock<Option<LiveScanProgress>>> {
+        self.live_progress.clone()
+    }
+
+    pub(crate) async fn live_progress(&self) -> Option<LiveScanProgress> {
+        self.live_progress.read().await.clone()
+    }
+
+    pub(crate) fn preserve_resume_flag(&self) -> Arc<AtomicBool> {
+        self.preserve_resume.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn set(&self, task_id: Uuid, lease_ttl_ms: u64) {
+        self.set_execution(task_id, None, lease_ttl_ms).await;
+    }
+
+    pub(crate) async fn set_execution(
+        &self,
+        task_id: Uuid,
+        execution_id: Option<Uuid>,
+        lease_ttl_ms: u64,
+    ) {
         self.cancel_requested.store(false, Ordering::Relaxed);
+        self.preserve_resume.store(false, Ordering::Relaxed);
         self.cancellation_reason.store(0, Ordering::Relaxed);
         *self.current.write().await = Some(task_id);
+        *self.current_execution.write().await = execution_id;
+        *self.live_progress.write().await = None;
         self.renew_lease(lease_ttl_ms).await;
-        tracing::debug!(%task_id, "active task set");
+        tracing::debug!(%task_id, ?execution_id, "active task set");
     }
 
     pub(crate) async fn clear(&self) {
         let previous_task_id = *self.current.read().await;
         *self.current.write().await = None;
+        *self.current_execution.write().await = None;
+        *self.live_progress.write().await = None;
         *self.lease_deadline.write().await = None;
         self.lease_ttl_ms.store(0, Ordering::Relaxed);
         self.cancel_requested.store(false, Ordering::Relaxed);
+        self.preserve_resume.store(false, Ordering::Relaxed);
         self.cancellation_reason.store(0, Ordering::Relaxed);
         self.lease_changed.notify_waiters();
         tracing::debug!(?previous_task_id, "active task cleared");
     }
 
+    #[cfg(test)]
     pub(crate) async fn request_cancel(&self, task_id: Uuid) {
+        self.request_cancel_execution(task_id, None, None).await;
+    }
+
+    pub(crate) async fn request_cancel_execution(
+        &self,
+        task_id: Uuid,
+        execution_id: Option<Uuid>,
+        reason: Option<&str>,
+    ) {
         let active_task_id = self.get().await;
-        if active_task_id == Some(task_id) {
-            self.request_cancellation(TaskCancellationReason::ServerRequested);
-            tracing::debug!(%task_id, "cancellation requested for active task");
+        let active_exec_id = self.execution_id().await;
+        let execution_matches = match (execution_id, active_exec_id) {
+            (Some(req), Some(cur)) => req == cur,
+            _ => true,
+        };
+        if active_task_id == Some(task_id) && execution_matches {
+            let cancel_reason = if reason == Some("rebalance") {
+                TaskCancellationReason::Rebalance
+            } else {
+                TaskCancellationReason::ServerRequested
+            };
+            self.request_cancellation(cancel_reason);
+            tracing::debug!(%task_id, ?execution_id, ?cancel_reason, "cancellation requested for active task");
         } else {
-            tracing::debug!(%task_id, ?active_task_id, "ignored cancellation for inactive task");
+            tracing::debug!(%task_id, ?active_task_id, ?execution_id, ?active_exec_id, "ignored cancellation for inactive task");
         }
     }
 
@@ -121,11 +189,15 @@ impl ActiveTask {
     }
 
     async fn apply_heartbeat_lease(&self, lease: HeartbeatLease) {
+        let execution_matches = match (lease.execution_id, self.execution_id().await) {
+            (Some(resp), Some(cur)) => resp == cur,
+            _ => true,
+        };
         match lease.status.as_str() {
-            "renewed" if self.get().await == Some(lease.task_id) => {
+            "renewed" if self.get().await == Some(lease.task_id) && execution_matches => {
                 self.renew_lease(lease.ttl_ms).await;
             }
-            "held" if self.get().await == Some(lease.task_id) => {
+            "held" if self.get().await == Some(lease.task_id) && execution_matches => {
                 self.renew_lease(lease.ttl_ms).await;
                 tracing::info!(
                     task_id = %lease.task_id,
@@ -137,7 +209,7 @@ impl ActiveTask {
             "completed" => {
                 tracing::debug!(task_id = %lease.task_id, "task already completed on the server")
             }
-            "lost" => {
+            "lost" if execution_matches => {
                 self.request_lease_lost_from(lease.task_id, "server_reported_lost")
                     .await;
             }
@@ -213,6 +285,12 @@ impl ActiveTask {
     }
 
     fn request_cancellation(&self, reason: TaskCancellationReason) {
+        let should_preserve = matches!(
+            reason,
+            TaskCancellationReason::Shutdown | TaskCancellationReason::LeaseLost
+        );
+        self.preserve_resume
+            .store(should_preserve, Ordering::Relaxed);
         self.cancellation_reason
             .store(reason.code(), Ordering::Relaxed);
         self.cancel_requested.store(true, Ordering::Relaxed);
@@ -231,6 +309,11 @@ struct HeartbeatPayload {
     scanner_id: Uuid,
     state: &'static str,
     active_task_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_execution_id: Option<Uuid>,
+    configured_rate: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_progress: Option<LiveScanProgress>,
     scanner_version: &'static str,
     system: SystemInfo,
     network_capabilities: NetworkCapabilities,
@@ -254,6 +337,8 @@ struct LatencyReport {
 struct TaskFailurePayload<'a> {
     scanner_id: Uuid,
     task_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<Uuid>,
     error: &'a str,
     retryable: bool,
     failure_class: &'a str,
@@ -263,6 +348,10 @@ struct TaskFailurePayload<'a> {
 struct TaskCancelledPayload {
     scanner_id: Uuid,
     task_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,11 +379,17 @@ struct HeartbeatCommand {
     #[serde(rename = "type")]
     command_type: String,
     task_id: Uuid,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct HeartbeatLease {
     task_id: Uuid,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
     status: String,
     #[allow(dead_code)]
     expires_at_ms: Option<i64>,
@@ -418,6 +513,8 @@ impl HeartbeatClient {
     pub(crate) async fn send(
         &self,
         active_task_id: Option<Uuid>,
+        active_execution_id: Option<Uuid>,
+        scan_progress: Option<LiveScanProgress>,
         stopping: bool,
     ) -> Result<HeartbeatResponse, ScannerError> {
         let state = if stopping {
@@ -465,6 +562,9 @@ impl HeartbeatClient {
             scanner_id: self.scanner_id,
             state,
             active_task_id,
+            active_execution_id,
+            configured_rate: runtime.rate,
+            scan_progress,
             scanner_version: env!("CARGO_PKG_VERSION"),
             system: SystemInfo::gather()?,
             network_capabilities: self.network_capabilities.get().await,
@@ -523,39 +623,48 @@ impl HeartbeatClient {
     pub(crate) async fn report_failure(
         &self,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         error: &str,
     ) -> Result<(), ScannerError> {
-        self.report_task_failure(task_id, error, true, "scan_error")
+        self.report_task_failure(task_id, execution_id, error, true, "scan_error")
             .await
     }
 
     pub(crate) async fn report_terminal_failure(
         &self,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         error: &str,
     ) -> Result<(), ScannerError> {
-        self.report_task_failure(task_id, error, false, "scan_error")
+        self.report_task_failure(task_id, execution_id, error, false, "scan_error")
             .await
     }
 
     pub(crate) async fn report_route_failure(
         &self,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         error: &str,
     ) -> Result<(), ScannerError> {
-        self.report_task_failure(task_id, error, true, "route_unavailable")
+        self.report_task_failure(task_id, execution_id, error, true, "route_unavailable")
             .await
     }
     pub(crate) async fn report_performance(
         &self,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         performance: &crate::performance::Performance,
     ) {
         let Some(base) = self.failure_url.strip_suffix("/api/scanner/task/fail") else {
             return;
         };
         let url = format!("{base}/api/scanner/task/performance");
-        let payload = serde_json::json!({"scanner_id":self.scanner_id,"task_id":task_id,"performance":performance});
+        let payload = serde_json::json!({
+            "scanner_id": self.scanner_id,
+            "task_id": task_id,
+            "execution_id": execution_id,
+            "performance": performance
+        });
         match tokio::time::timeout(
             Duration::from_secs(2),
             self.client
@@ -570,6 +679,7 @@ impl HeartbeatClient {
     async fn report_task_failure(
         &self,
         task_id: Uuid,
+        execution_id: Option<Uuid>,
         error: &str,
         retryable: bool,
         failure_class: &str,
@@ -577,11 +687,12 @@ impl HeartbeatClient {
         let payload = TaskFailurePayload {
             scanner_id: self.scanner_id,
             task_id,
+            execution_id,
             error,
             retryable,
             failure_class,
         };
-        tracing::debug!(%task_id, retryable, "reporting scan task failure");
+        tracing::debug!(%task_id, ?execution_id, retryable, "reporting scan task failure");
         let response = self
             .client
             .post_json(&self.failure_url, &payload, "report task failure")
@@ -594,8 +705,13 @@ impl HeartbeatClient {
         }
     }
 
-    pub(crate) async fn report_cancelled(&self, task_id: Uuid) -> Result<(), ScannerError> {
-        tracing::debug!(%task_id, "acknowledging scan task cancellation");
+    pub(crate) async fn report_cancelled(
+        &self,
+        task_id: Uuid,
+        execution_id: Option<Uuid>,
+        reason: Option<&'static str>,
+    ) -> Result<(), ScannerError> {
+        tracing::debug!(%task_id, ?execution_id, ?reason, "acknowledging scan task cancellation");
         let response = self
             .client
             .post_json(
@@ -603,6 +719,8 @@ impl HeartbeatClient {
                 &TaskCancelledPayload {
                     scanner_id: self.scanner_id,
                     task_id,
+                    execution_id,
+                    reason,
                 },
                 "report task cancellation",
             )
@@ -635,8 +753,19 @@ impl HeartbeatClient {
         if let Some(command) = response.command
             && command.command_type == "cancel_task"
         {
-            tracing::debug!(task_id = %command.task_id, "applying heartbeat cancellation command");
-            active.request_cancel(command.task_id).await;
+            tracing::debug!(
+                task_id = %command.task_id,
+                execution_id = ?command.execution_id,
+                reason = ?command.reason,
+                "applying heartbeat cancellation command"
+            );
+            active
+                .request_cancel_execution(
+                    command.task_id,
+                    command.execution_id,
+                    command.reason.as_deref(),
+                )
+                .await;
         } else {
             tracing::debug!("heartbeat contained no actionable command");
         }
@@ -796,6 +925,7 @@ mod tests {
         active
             .apply_heartbeat_lease(HeartbeatLease {
                 task_id,
+                execution_id: None,
                 status: "lost".to_owned(),
                 expires_at_ms: None,
                 ttl_ms: 90_000,

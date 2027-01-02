@@ -109,6 +109,7 @@ mod tests {
             protocol_version: 3,
             scanner_id: uuid::Uuid::nil(),
             task_id: uuid::Uuid::nil(),
+            execution_id: None,
             upload_id: uuid::Uuid::nil(),
             batch_index: 0,
             is_final: false,

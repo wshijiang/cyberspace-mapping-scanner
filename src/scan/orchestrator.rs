@@ -2,8 +2,22 @@ use super::engines::{dns, domain_probe, masscan, nuclei, zgrab2};
 use super::observation::ScanObservation;
 use super::plan::{ScanPlan, ScanStageKind};
 use crate::error::ScannerError;
+use crate::heartbeat::LiveScanProgress;
 use crate::types::{DnsConfig, MasscanConfig, NucleiConfig, ServiceDetectionConfig, TargetParams};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock;
+
+#[derive(Clone, Default)]
+pub(crate) struct MasscanResumeContext {
+    pub(crate) work_dir: Option<PathBuf>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) estimated_packets: u64,
+    pub(crate) preserve_resume: Option<Arc<AtomicBool>>,
+    pub(crate) live_progress: Option<Arc<RwLock<Option<LiveScanProgress>>>>,
+    pub(crate) telemetry: Option<Arc<Mutex<Option<masscan::MasscanTelemetry>>>>,
+}
 
 pub(crate) enum ScanOutcome {
     // Keep DNS evidence even when dns_ports omits DNS from the result stream.
@@ -27,6 +41,7 @@ pub(crate) struct ScanRuntimeConfig<'a> {
     pub(crate) dns_resolvers: &'a [crate::types::DnsResolver],
     pub(crate) ipv4_ready: bool,
     pub(crate) ipv6_ready: bool,
+    pub(crate) resume: MasscanResumeContext,
 }
 
 /// A task may opt out of web content enrichment, but never opt back in past
@@ -171,18 +186,36 @@ pub(crate) async fn run_scan(
                 } else {
                     vec![target.clone()]
                 };
-                ports.clear();
+                let initial_ports = if port_targets.len() == 1 && resumed_stage == stage_index {
+                    std::mem::take(&mut ports)
+                } else {
+                    ports.clear();
+                    Vec::new()
+                };
+                let single_target = port_targets.len() == 1;
+                let mut initial_ports = Some(initial_ports);
                 for port_target in port_targets {
-                    match run_ports(&mut config, &port_target, cancel_requested)
-                        .await
-                        .map_err(|source| {
-                            ScannerError::engine_stage(
-                                "masscan",
-                                "port_discovery",
-                                "port_discovery_failed",
-                                source,
-                            )
-                        })? {
+                    let seed_ports = if single_target {
+                        initial_ports.take().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    match run_ports(
+                        &mut config,
+                        &port_target,
+                        seed_ports,
+                        single_target,
+                        cancel_requested,
+                    )
+                    .await
+                    .map_err(|source| {
+                        ScannerError::engine_stage(
+                            "masscan",
+                            "port_discovery",
+                            "port_discovery_failed",
+                            source,
+                        )
+                    })? {
                         masscan::EngineOutcome::Completed(results) => ports.extend(results),
                         masscan::EngineOutcome::Cancelled => return Ok(ScanOutcome::Cancelled),
                     }
@@ -597,10 +630,60 @@ fn invalid_output() -> ScannerError {
 async fn run_ports(
     config: &mut ScanRuntimeConfig<'_>,
     target: &TargetParams,
+    initial_ports: Vec<crate::scan::PortObservation>,
+    allow_resume: bool,
     cancel: &AtomicBool,
 ) -> Result<masscan::EngineOutcome, ScannerError> {
     if config.environment.is_none() {
-        return masscan::run(config.scanner_path, config.masscan, target, cancel).await;
+        let use_resume = allow_resume
+            && config.masscan.output_mode == crate::types::MasscanOutputMode::StandardList
+            && (config.resume.work_dir.is_some() || config.resume.seed.is_some());
+        let (seed, resume_index, initial_chunk, initial_elapsed_ms) = if use_resume {
+            let ckpt_seed = config.journal.as_ref().and_then(|j| j.state.masscan_seed);
+            let ckpt_resume = config
+                .journal
+                .as_ref()
+                .map_or(0, |j| j.state.masscan_resume_index);
+            let ckpt_chunk = config.journal.as_ref().map_or(0, |j| j.state.chunk);
+            let ckpt_elapsed = config.journal.as_ref().map_or(0, |j| j.state.elapsed_ms);
+            (
+                ckpt_seed.or(config.resume.seed),
+                ckpt_resume,
+                ckpt_chunk.saturating_add(1),
+                ckpt_elapsed,
+            )
+        } else {
+            (None, 0, 1, 0)
+        };
+        let options = masscan::MasscanRunOptions {
+            work_dir: config.resume.work_dir.as_deref(),
+            seed,
+            resume_index,
+            estimated_packets: config.resume.estimated_packets,
+            initial_ports,
+            initial_chunk,
+            initial_elapsed_ms,
+            preserve_resume: config.resume.preserve_resume.clone(),
+            live_progress: config.resume.live_progress.clone(),
+        };
+        return match masscan::run_with_options(
+            config.scanner_path,
+            config.masscan,
+            target,
+            options,
+            config.journal.as_mut(),
+            cancel,
+        )
+        .await?
+        {
+            masscan::ResumableEngineOutcome::Completed(ports, telemetry) => {
+                if let Some(slot) = &config.resume.telemetry {
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(telemetry);
+                }
+                Ok(masscan::EngineOutcome::Completed(ports))
+            }
+            masscan::ResumableEngineOutcome::Cancelled => Ok(masscan::EngineOutcome::Cancelled),
+        };
     }
     let result = module_stage(
         config,
@@ -998,6 +1081,7 @@ done
                     dns_resolvers: &[],
                     ipv4_ready: true,
                     ipv6_ready: false,
+                    resume: Default::default(),
                 },
                 &plan,
                 &target,
@@ -1128,6 +1212,7 @@ done
                 dns_resolvers: &[],
                 ipv4_ready: true,
                 ipv6_ready: false,
+                resume: Default::default(),
             },
             &plan,
             &target,
@@ -1197,6 +1282,7 @@ done
                 dns_resolvers: &[],
                 ipv4_ready: true,
                 ipv6_ready: false,
+                resume: Default::default(),
             },
             &plan,
             &target,
@@ -1271,6 +1357,7 @@ done
                 dns_resolvers: &[],
                 ipv4_ready: true,
                 ipv6_ready: false,
+                resume: Default::default(),
             },
             &plan,
             &target,
@@ -1338,6 +1425,7 @@ done
                 dns_resolvers: &[],
                 ipv4_ready: true,
                 ipv6_ready: false,
+                resume: Default::default(),
             },
             &plan,
             &target,

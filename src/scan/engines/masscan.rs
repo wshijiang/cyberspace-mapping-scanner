@@ -1,23 +1,64 @@
 use crate::error::ScannerError;
-use crate::scan::PortObservation;
+use crate::heartbeat::LiveScanProgress;
+use crate::journal::ScanJournal;
+use crate::scan::{PortObservation, ScanObservation};
 use crate::types::{MasscanConfig, MasscanOutputMode, TargetParams};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
+use tokio::sync::RwLock;
 use tokio::time::{Duration, sleep, timeout};
 
 const MAX_SCANNER_STDERR_BYTES: usize = 4096;
 const MAX_SCANNER_LINE_BYTES: usize = 4096;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const GRACEFUL_PAUSE_TIMEOUT: Duration = Duration::from_secs(8);
+const CHECKPOINT_FLUSH_BATCH: usize = 500;
+const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MasscanTelemetry {
+    pub(crate) elapsed_ms: u64,
+    pub(crate) peak_pps: f64,
+    pub(crate) measured_pps: f64,
+    pub(crate) estimated_packets: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct MasscanRunOptions<'a> {
+    pub(crate) work_dir: Option<&'a Path>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) resume_index: u64,
+    pub(crate) estimated_packets: u64,
+    pub(crate) initial_ports: Vec<PortObservation>,
+    pub(crate) initial_chunk: usize,
+    pub(crate) initial_elapsed_ms: u64,
+    pub(crate) preserve_resume: Option<Arc<AtomicBool>>,
+    pub(crate) live_progress: Option<Arc<RwLock<Option<LiveScanProgress>>>>,
+}
 
 #[derive(Debug)]
 pub(crate) enum EngineOutcome {
     Completed(Vec<PortObservation>),
     Cancelled,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResumableEngineOutcome {
+    Completed(Vec<PortObservation>, MasscanTelemetry),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct LiveStatus {
+    measured_pps: f64,
+    peak_pps: f64,
+    done_pct: f32,
 }
 
 #[derive(Default)]
@@ -116,8 +157,51 @@ pub(crate) async fn run(
     target: &TargetParams,
     cancel_requested: &AtomicBool,
 ) -> Result<EngineOutcome, ScannerError> {
+    match run_with_options(
+        path,
+        config,
+        target,
+        MasscanRunOptions::default(),
+        None,
+        cancel_requested,
+    )
+    .await?
+    {
+        ResumableEngineOutcome::Completed(ports, _) => Ok(EngineOutcome::Completed(ports)),
+        ResumableEngineOutcome::Cancelled => Ok(EngineOutcome::Cancelled),
+    }
+}
+
+pub(crate) async fn run_with_options<'j>(
+    path: &str,
+    config: &MasscanConfig,
+    target: &TargetParams,
+    options: MasscanRunOptions<'_>,
+    mut journal: Option<&mut ScanJournal<'j>>,
+    cancel_requested: &AtomicBool,
+) -> Result<ResumableEngineOutcome, ScannerError> {
     if cancel_requested.load(Ordering::Relaxed) {
-        return Ok(EngineOutcome::Cancelled);
+        return Ok(ResumableEngineOutcome::Cancelled);
+    }
+    let estimated_packets = if options.estimated_packets > 0 {
+        options.estimated_packets
+    } else {
+        estimate_target_packets(&target.ip, &target.port)
+    };
+    let resume_enabled =
+        config.output_mode == MasscanOutputMode::StandardList && options.seed.is_some();
+    if let Some(work_dir) = options.work_dir {
+        std::fs::create_dir_all(work_dir).map_err(|e| {
+            ScannerError::Scan(format!(
+                "failed to create masscan work directory '{}': {e}",
+                work_dir.display()
+            ))
+        })?;
+        // Remove stale paused.conf before starting a new pass so we only read a freshly written one.
+        let stale_paused = work_dir.join("paused.conf");
+        if stale_paused.exists() {
+            let _ = std::fs::remove_file(&stale_paused);
+        }
     }
     tracing::debug!(
         scanner_path = path,
@@ -127,14 +211,28 @@ pub(crate) async fn run(
         output_mode = ?config.output_mode,
         wait_seconds = config.wait_seconds,
         max_runtime_seconds = config.max_runtime_seconds,
+        seed = ?options.seed,
+        resume_index = options.resume_index,
+        estimated_packets,
         banner_scan = false,
         "spawning masscan process"
     );
     let started_at = Instant::now();
-    let mut command = scanner_command(path, config, target);
+    let mut command = scanner_command_with_resume(
+        path,
+        config,
+        target,
+        options.work_dir,
+        if resume_enabled { options.seed } else { None },
+        if resume_enabled {
+            options.resume_index
+        } else {
+            0
+        },
+    );
     let mut child = tokio::select! {
         biased;
-        _ = wait_for_cancellation(cancel_requested) => return Ok(EngineOutcome::Cancelled),
+        _ = wait_for_cancellation(cancel_requested) => return Ok(ResumableEngineOutcome::Cancelled),
         child = crate::process::spawn(&mut command) => {
             child.map_err(|e| ScannerError::Scan(format!("failed to spawn scanner: {e}")))?
         },
@@ -149,16 +247,44 @@ pub(crate) async fn run(
         .take()
         .ok_or_else(|| ScannerError::Scan("scanner stderr unavailable".into()))?;
     let mut reader = BufReader::new(stdout);
-    let mut observations = CollectedPorts::default();
+    let mut observations = CollectedPorts::from_initial(options.initial_ports);
     let mut stderr_output = StderrCapture::default();
+    let live_status = Arc::new(Mutex::new(LiveStatus::default()));
+    let mut next_chunk = options.initial_chunk.max(1);
+    let mut flushed_len = observations.results.len();
 
     // All three operations are polled together. The readers stay in this scope so
     // an early failure can still kill/reap the child and collect remaining stderr.
     let outcome = {
+        let stderr_status = live_status.clone();
+        let stderr_progress = options.live_progress.clone();
+        let stdout_status = live_status.clone();
         let execution = async {
             let (_, _, status) = tokio::try_join!(
-                collect_stdout(&mut reader, config.output_mode, &mut observations),
-                collect_stderr(&mut stderr, &mut stderr_output),
+                collect_stdout_resumable(
+                    &mut reader,
+                    config.output_mode,
+                    &mut observations,
+                    StdoutFlushContext {
+                        journal: journal.as_deref_mut(),
+                        seed: options.seed.filter(|_| resume_enabled),
+                        base_resume_index: options.resume_index,
+                        estimated_packets,
+                        started_at,
+                        initial_elapsed_ms: options.initial_elapsed_ms,
+                        live_status: stdout_status,
+                        next_chunk: &mut next_chunk,
+                        flushed_len: &mut flushed_len,
+                    },
+                ),
+                collect_stderr_with_status(
+                    &mut stderr,
+                    &mut stderr_output,
+                    stderr_status,
+                    stderr_progress,
+                    estimated_packets,
+                    options.resume_index,
+                ),
                 async {
                     child.wait().await.map_err(|error| ProcessFailure {
                         stage: "process_exit",
@@ -187,14 +313,32 @@ pub(crate) async fn run(
         }
     };
 
+    let should_preserve_resume = matches!(outcome, ProcessOutcome::Cancelled)
+        && resume_enabled
+        && options
+            .preserve_resume
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+
     let outcome = if matches!(outcome, ProcessOutcome::Exited(_)) {
         outcome
     } else {
-        let cleanup = stop_child(&mut child).await;
+        let cleanup = if should_preserve_resume {
+            graceful_pause_child(&mut child).await
+        } else {
+            stop_child(&mut child).await
+        };
         // A descendant retaining stderr must not block cancellation indefinitely.
         let drain = timeout(
             CLEANUP_TIMEOUT,
-            collect_stderr(&mut stderr, &mut stderr_output),
+            collect_stderr_with_status(
+                &mut stderr,
+                &mut stderr_output,
+                live_status.clone(),
+                None,
+                estimated_packets,
+                options.resume_index,
+            ),
         )
         .await;
         if !matches!(drain, Ok(Ok(()))) {
@@ -216,12 +360,63 @@ pub(crate) async fn run(
 
     let (status, failure) = match outcome {
         ProcessOutcome::Cancelled => {
+            if should_preserve_resume {
+                let paused_values = options.work_dir.and_then(|dir| {
+                    std::fs::read_to_string(dir.join("paused.conf"))
+                        .ok()
+                        .and_then(|content| parse_paused_conf(&content))
+                });
+                let live = live_status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .done_pct;
+                let (saved_seed, saved_resume_index) = match paused_values {
+                    Some((seed, idx)) => (seed, idx.max(options.resume_index)),
+                    None => (
+                        options.seed.unwrap_or(0),
+                        safe_resume_index(estimated_packets, live, options.resume_index),
+                    ),
+                };
+                if let Some(j) = journal
+                    && saved_seed != 0
+                {
+                    let delta: Vec<ScanObservation> = observations.results[flushed_len..]
+                        .iter()
+                        .cloned()
+                        .map(ScanObservation::Port)
+                        .collect();
+                    let elapsed_ms = options
+                        .initial_elapsed_ms
+                        .saturating_add(started_at.elapsed().as_millis() as u64);
+                    if let Err(error) = j.save_masscan_progress(
+                        next_chunk,
+                        elapsed_ms,
+                        saved_seed,
+                        saved_resume_index,
+                        (!delta.is_empty()).then_some(delta.as_slice()),
+                    ) {
+                        tracing::warn!(%error, "failed to persist masscan resume checkpoint");
+                    } else {
+                        tracing::info!(
+                            event = "MasscanResumeSaved",
+                            seed = saved_seed,
+                            resume_index = saved_resume_index,
+                            from_paused_conf = paused_values.is_some(),
+                            saved_ports = delta.len(),
+                            "saved masscan native resume checkpoint"
+                        );
+                    }
+                }
+            } else if let Some(work_dir) = options.work_dir {
+                let _ = std::fs::remove_dir_all(work_dir);
+            }
             tracing::info!(
                 event = "PortDiscoveryCancelled",
                 result_count = observations.results.len(),
+                preserved_resume = should_preserve_resume,
                 "masscan cancelled"
             );
-            return Ok(EngineOutcome::Cancelled);
+            return Ok(ResumableEngineOutcome::Cancelled);
         }
         ProcessOutcome::Failed(error) => (None, Some(error)),
         ProcessOutcome::Exited(status) if !status.success() => (
@@ -234,11 +429,25 @@ pub(crate) async fn run(
         ),
         ProcessOutcome::Exited(status) => (Some(status), None),
     };
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    let total_elapsed_ms = options.initial_elapsed_ms.saturating_add(elapsed_ms);
+    let (live_pps, peak_pps) = {
+        let guard = live_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.measured_pps, guard.peak_pps)
+    };
+    let effective_pps = if total_elapsed_ms > 0 && estimated_packets > 0 {
+        estimated_packets as f64 / (total_elapsed_ms as f64 / 1000.0)
+    } else {
+        live_pps
+    };
     tracing::info!(
         event = "PortDiscoveryCompleted",
         exit_code = ?status.and_then(|s| s.code()),
         success = failure.is_none(),
-        elapsed_ms = started_at.elapsed().as_millis(),
+        elapsed_ms,
+        total_elapsed_ms,
         output_mode = ?config.output_mode,
         discovered_count = observations.discovered_count,
         unknown_count = observations.unknown_count,
@@ -246,6 +455,8 @@ pub(crate) async fn run(
         filtered_count = observations.filtered_count,
         duplicate_count = observations.duplicate_count,
         result_count = observations.results.len(),
+        measured_pps = effective_pps,
+        peak_pps,
         "port discovery finished"
     );
     if let Some(error) = failure {
@@ -262,21 +473,39 @@ pub(crate) async fn run(
             detail,
             process_id,
             status.and_then(|s| s.code()),
-            started_at.elapsed().as_millis() as u64,
+            elapsed_ms,
             observations.results.len(),
             observations.invalid_count,
             stderr_output.bytes,
             stderr_output.truncated,
         ));
     }
+    if let Some(work_dir) = options.work_dir {
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
     // A lease can be revoked just as the process/readers finish.
     if cancel_requested.load(Ordering::Relaxed) {
-        return Ok(EngineOutcome::Cancelled);
+        return Ok(ResumableEngineOutcome::Cancelled);
     }
-    Ok(EngineOutcome::Completed(observations.results))
+    Ok(ResumableEngineOutcome::Completed(
+        observations.results,
+        MasscanTelemetry {
+            elapsed_ms: total_elapsed_ms,
+            peak_pps,
+            measured_pps: effective_pps,
+            estimated_packets,
+        },
+    ))
 }
 
-fn scanner_command(path: &str, config: &MasscanConfig, target: &TargetParams) -> Command {
+fn scanner_command_with_resume(
+    path: &str,
+    config: &MasscanConfig,
+    target: &TargetParams,
+    work_dir: Option<&Path>,
+    seed: Option<u64>,
+    resume_index: u64,
+) -> Command {
     let mut command = Command::new(path);
     command
         .arg(&target.ip)
@@ -288,6 +517,15 @@ fn scanner_command(path: &str, config: &MasscanConfig, target: &TargetParams) ->
         command
             .args(["--nointeractive", "--open-only"])
             .args(["--wait", &config.wait_seconds.to_string()]);
+        if let Some(seed) = seed {
+            command.args(["--seed", &seed.to_string()]);
+            if resume_index > 0 {
+                command.args(["--resume-index", &resume_index.to_string()]);
+            }
+        }
+    }
+    if let Some(dir) = work_dir {
+        command.current_dir(dir);
     }
     // Compatible mode intentionally retains the old fork's argument contract.
     command
@@ -327,6 +565,31 @@ async fn stop_child(child: &mut Child) -> Result<(), String> {
     Ok(())
 }
 
+async fn graceful_pause_child(child: &mut Child) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            // Send SIGINT so official masscan writes `paused.conf` with exact seed and resume-index.
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+            if rc == 0 {
+                match timeout(GRACEFUL_PAUSE_TIMEOUT, child.wait()).await {
+                    Ok(Ok(_)) => return Ok(()),
+                    Ok(Err(e)) => {
+                        return Err(format!("failed waiting for masscan SIGINT exit: {e}"));
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            pid,
+                            "masscan did not exit after SIGINT within grace timeout; escalating to SIGKILL"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    stop_child(child).await
+}
+
 #[derive(Default)]
 struct CollectedPorts {
     results: Vec<PortObservation>,
@@ -340,6 +603,16 @@ struct CollectedPorts {
 }
 
 impl CollectedPorts {
+    fn from_initial(initial: Vec<PortObservation>) -> Self {
+        let mut collected = Self::default();
+        for observation in initial {
+            collected.insert(observation, true);
+        }
+        collected.discovered_count = 0;
+        collected.duplicate_count = 0;
+        collected
+    }
+
     fn insert(&mut self, observation: PortObservation, has_timestamp: bool) {
         self.discovered_count += 1;
         let key = (
@@ -361,12 +634,26 @@ impl CollectedPorts {
     }
 }
 
-async fn collect_stdout<R: AsyncBufRead + Unpin>(
+struct StdoutFlushContext<'a, 'j> {
+    journal: Option<&'a mut ScanJournal<'j>>,
+    seed: Option<u64>,
+    base_resume_index: u64,
+    estimated_packets: u64,
+    started_at: Instant,
+    initial_elapsed_ms: u64,
+    live_status: Arc<Mutex<LiveStatus>>,
+    next_chunk: &'a mut usize,
+    flushed_len: &'a mut usize,
+}
+
+async fn collect_stdout_resumable<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     mode: MasscanOutputMode,
     observations: &mut CollectedPorts,
+    mut flush: StdoutFlushContext<'_, '_>,
 ) -> Result<(), ProcessFailure> {
     let mut buffer = Vec::new();
+    let mut last_flush = Instant::now();
     loop {
         let line = read_bounded_line(reader, &mut buffer)
             .await
@@ -381,7 +668,47 @@ async fn collect_stdout<R: AsyncBufRead + Unpin>(
         let Some(line) = line else { return Ok(()) };
         match MasscanLine::parse(&line, mode) {
             Ok(MasscanLine::Discovered(record, has_timestamp)) => {
-                observations.insert(record, has_timestamp)
+                observations.insert(record, has_timestamp);
+                let pending = observations
+                    .results
+                    .len()
+                    .saturating_sub(*flush.flushed_len);
+                if let (Some(seed), Some(journal)) = (flush.seed, flush.journal.as_deref_mut())
+                    && (pending >= CHECKPOINT_FLUSH_BATCH
+                        || (pending > 0 && last_flush.elapsed() >= CHECKPOINT_FLUSH_INTERVAL))
+                {
+                    let done_pct = flush
+                        .live_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .done_pct;
+                    let safe_idx = safe_resume_index(
+                        flush.estimated_packets,
+                        done_pct,
+                        flush.base_resume_index,
+                    );
+                    let delta: Vec<ScanObservation> = observations.results[*flush.flushed_len..]
+                        .iter()
+                        .cloned()
+                        .map(ScanObservation::Port)
+                        .collect();
+                    let elapsed_ms = flush
+                        .initial_elapsed_ms
+                        .saturating_add(flush.started_at.elapsed().as_millis() as u64);
+                    if let Err(error) = journal.save_masscan_progress(
+                        *flush.next_chunk,
+                        elapsed_ms,
+                        seed,
+                        safe_idx,
+                        Some(&delta),
+                    ) {
+                        tracing::warn!(%error, "failed incremental masscan checkpoint flush");
+                    } else {
+                        *flush.flushed_len = observations.results.len();
+                        *flush.next_chunk = flush.next_chunk.saturating_add(1);
+                        last_flush = Instant::now();
+                    }
+                }
             }
             Ok(MasscanLine::Ignored) => {}
             Ok(MasscanLine::Filtered) => observations.filtered_count += 1,
@@ -440,11 +767,17 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-async fn collect_stderr(
+async fn collect_stderr_with_status(
     stderr: &mut ChildStderr,
     capture: &mut StderrCapture,
+    live_status: Arc<Mutex<LiveStatus>>,
+    live_progress: Option<Arc<RwLock<Option<LiveScanProgress>>>>,
+    estimated_packets: u64,
+    base_resume_index: u64,
 ) -> Result<(), ProcessFailure> {
     let mut chunk = [0u8; 8192];
+    let mut line_buf = Vec::new();
+    let mut last_publish = Instant::now() - Duration::from_secs(5);
     loop {
         let count = stderr
             .read(&mut chunk)
@@ -455,15 +788,226 @@ async fn collect_stderr(
                 detail: format!("failed to read masscan stderr: {error}"),
             })?;
         if count == 0 {
+            if !line_buf.is_empty() {
+                process_stderr_line(
+                    &line_buf,
+                    capture,
+                    &live_status,
+                    live_progress.as_ref(),
+                    estimated_packets,
+                    base_resume_index,
+                    &mut last_publish,
+                    true,
+                )
+                .await;
+            }
             return Ok(());
         }
         capture.bytes = capture.bytes.saturating_add(count);
-        let remaining = MAX_SCANNER_STDERR_BYTES.saturating_sub(capture.data.len());
-        capture
-            .data
-            .extend_from_slice(&chunk[..count.min(remaining)]);
-        capture.truncated |= count > remaining;
+        for &b in &chunk[..count] {
+            if b == b'\n' || b == b'\r' {
+                if !line_buf.is_empty() {
+                    process_stderr_line(
+                        &line_buf,
+                        capture,
+                        &live_status,
+                        live_progress.as_ref(),
+                        estimated_packets,
+                        base_resume_index,
+                        &mut last_publish,
+                        false,
+                    )
+                    .await;
+                    line_buf.clear();
+                }
+            } else if line_buf.len() < MAX_SCANNER_LINE_BYTES {
+                line_buf.push(b);
+            }
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_stderr_line(
+    raw: &[u8],
+    capture: &mut StderrCapture,
+    live_status: &Arc<Mutex<LiveStatus>>,
+    live_progress: Option<&Arc<RwLock<Option<LiveScanProgress>>>>,
+    estimated_packets: u64,
+    base_resume_index: u64,
+    last_publish: &mut Instant,
+    force_publish: bool,
+) {
+    let text = String::from_utf8_lossy(raw);
+    if let Some((pps, done_pct)) = parse_masscan_status_line(&text) {
+        let (peak_pps, safe_idx) = {
+            let mut guard = live_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.measured_pps = pps;
+            if pps > guard.peak_pps {
+                guard.peak_pps = pps;
+            }
+            if done_pct > guard.done_pct {
+                guard.done_pct = done_pct;
+            }
+            (
+                guard.peak_pps,
+                safe_resume_index(estimated_packets, guard.done_pct, base_resume_index),
+            )
+        };
+        if let Some(progress_slot) = live_progress
+            && (force_publish || last_publish.elapsed() >= Duration::from_secs(1))
+        {
+            *progress_slot.write().await = Some(LiveScanProgress {
+                stage: "port_discovery",
+                measured_pps: pps,
+                peak_pps,
+                done_pct,
+                resume_index: safe_idx,
+                estimated_packets,
+            });
+            *last_publish = Instant::now();
+        }
+        return;
+    }
+    let remaining = MAX_SCANNER_STDERR_BYTES.saturating_sub(capture.data.len());
+    if remaining > 0 {
+        let copy_len = raw.len().min(remaining);
+        capture.data.extend_from_slice(&raw[..copy_len]);
+        if copy_len < remaining {
+            capture.data.push(b'\n');
+        }
+    }
+    capture.truncated |= raw.len() > remaining;
+}
+
+/// Parse official masscan status line on stderr:
+/// e.g. `rate: 171.23-kpps, 42.10% done, 0:02:14 remaining, found=1234`
+pub(crate) fn parse_masscan_status_line(line: &str) -> Option<(f64, f32)> {
+    let rate_idx = line.find("rate:")?;
+    let after_rate = line[rate_idx + 5..].trim_start();
+    let rate_token = after_rate.split([',', ' ', '\t']).next()?;
+    let (num_str, multiplier) = if let Some(v) = rate_token.strip_suffix("-Mpps") {
+        (v, 1_000_000.0)
+    } else if let Some(v) = rate_token.strip_suffix("Mpps") {
+        (v, 1_000_000.0)
+    } else if let Some(v) = rate_token.strip_suffix("-kpps") {
+        (v, 1_000.0)
+    } else if let Some(v) = rate_token.strip_suffix("kpps") {
+        (v, 1_000.0)
+    } else if let Some(v) = rate_token.strip_suffix("-pps") {
+        (v, 1.0)
+    } else {
+        (rate_token.strip_suffix("pps")?, 1.0)
+    };
+    let pps = num_str.trim().parse::<f64>().ok()? * multiplier;
+    if !pps.is_finite() || pps < 0.0 {
+        return None;
+    }
+    let done_idx = line.find("% done")?;
+    let before_done = line[..done_idx].trim_end();
+    let pct_token = before_done.rsplit([',', ' ', '\t']).next()?;
+    let done_pct = pct_token.parse::<f32>().ok()?.clamp(0.0, 100.0);
+    Some((pps, done_pct))
+}
+
+/// Parse `seed = ...` and `resume-index = ...` from masscan's native `paused.conf`.
+pub(crate) fn parse_paused_conf(content: &str) -> Option<(u64, u64)> {
+    let mut seed: Option<u64> = None;
+    let mut resume_index: Option<u64> = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "seed" => seed = value.trim().parse::<u64>().ok(),
+            "resume-index" => resume_index = value.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some((seed?, resume_index?))
+}
+
+/// Conservative crash-recovery resume index derived from progress percentage with a 0.5% safety backstep.
+pub(crate) fn safe_resume_index(
+    estimated_packets: u64,
+    done_pct: f32,
+    prev_resume_index: u64,
+) -> u64 {
+    if estimated_packets == 0 || !done_pct.is_finite() || done_pct <= 0.5 {
+        return prev_resume_index;
+    }
+    let safe_ratio = ((f64::from(done_pct) - 0.5) / 100.0).clamp(0.0, 0.995);
+    let candidate = (estimated_packets as f64 * safe_ratio).floor() as u64;
+    candidate.max(prev_resume_index).min(estimated_packets)
+}
+
+/// Estimate total IP*port packet probes for a masscan target expression.
+pub(crate) fn estimate_target_packets(ip_expr: &str, port_expr: &str) -> u64 {
+    let port_count = count_ports(port_expr);
+    if port_count == 0 {
+        return 0;
+    }
+    let mut total_ips: u128 = 0;
+    for raw in ip_expr.split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let addrs: u128 = if let Ok(net) = raw.parse::<ipnet::IpNet>() {
+            let host_bits = match net {
+                ipnet::IpNet::V4(v4) => u32::from(32 - v4.prefix_len()),
+                ipnet::IpNet::V6(v6) => u32::from(128 - v6.prefix_len()),
+            };
+            if host_bits >= 64 {
+                u128::from(u64::MAX)
+            } else {
+                1u128 << host_bits
+            }
+        } else if raw.parse::<IpAddr>().is_ok() {
+            1
+        } else {
+            0
+        };
+        total_ips = total_ips.saturating_add(addrs);
+    }
+    let packets = total_ips.saturating_mul(u128::from(port_count));
+    u64::try_from(packets).unwrap_or(u64::MAX)
+}
+
+fn count_ports(port_expr: &str) -> u64 {
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for segment in port_expr.split(',') {
+        let segment = segment.trim();
+        let (start, end) = match segment.split_once('-') {
+            Some((a, b)) => match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                (Ok(a), Ok(b)) if a > 0 && a <= b => (a, b),
+                _ => continue,
+            },
+            None => match segment.parse::<u16>() {
+                Ok(p) if p > 0 => (p, p),
+                _ => continue,
+            },
+        };
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut count = 0u64;
+    let mut current_end = 0u32;
+    for (start, end) in ranges {
+        let s = u32::from(start).max(current_end + 1);
+        let e = u32::from(end);
+        if s <= e {
+            count += u64::from(e - s + 1);
+            current_end = e;
+        }
+    }
+    count
 }
 
 // ---- Masscan line parser ------------------------------------------------
@@ -1149,5 +1693,165 @@ exit 7
             .parse()
             .unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[test]
+    fn parses_masscan_status_lines_and_paused_conf() {
+        let (pps, pct) = parse_masscan_status_line(
+            "rate:  171.23-kpps, 42.10% done,   0:02:14 remaining, found=1234",
+        )
+        .unwrap();
+        assert!((pps - 171_230.0).abs() < 1.0);
+        assert!((pct - 42.10).abs() < 0.01);
+
+        let (pps, pct) =
+            parse_masscan_status_line("rate: 1.50-Mpps, 99.90% done, waiting 10-secs").unwrap();
+        assert!((pps - 1_500_000.0).abs() < 1.0);
+        assert!((pct - 99.90).abs() < 0.01);
+
+        let (pps, pct) = parse_masscan_status_line("rate: 500.00-pps, 10.00% done").unwrap();
+        assert!((pps - 500.0).abs() < 0.1);
+        assert!((pct - 10.0).abs() < 0.01);
+
+        assert!(parse_masscan_status_line("permission denied").is_none());
+
+        let paused = "# resume info\nrate = 100000.00\nseed = 5391402425458307641\nresume-index = 98765432\n";
+        assert_eq!(
+            parse_paused_conf(paused),
+            Some((5391402425458307641, 98765432))
+        );
+        assert_eq!(parse_paused_conf("rate = 1000\n"), None);
+    }
+
+    #[test]
+    fn estimates_packets_and_conservative_resume_index() {
+        assert_eq!(estimate_target_packets("192.0.2.0/24", "80,443"), 512);
+        assert_eq!(
+            estimate_target_packets("192.0.2.0/24,198.51.100.0/24", "1-10,10,5-8"),
+            5120
+        );
+        assert_eq!(safe_resume_index(10_000, 0.4, 0), 0);
+        assert_eq!(safe_resume_index(10_000, 50.5, 0), 5_000);
+        assert_eq!(safe_resume_index(10_000, 20.0, 4_000), 4_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigint_writes_paused_conf_and_resumes_from_exact_index() {
+        let work_dir =
+            std::env::temp_dir().join(format!("masscan-resume-work-{}", uuid::Uuid::now_v7()));
+        let db_path = std::env::temp_dir().join(format!(
+            "masscan-resume-db-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let scanner = TestScanner::new(
+            r#"
+if printf '%s' "$*" | grep -q -- '--resume-index 4242'; then
+  printf '%s' "$*" | grep -q -- '--seed 777777' || exit 8
+  printf 'rate: 125.00-kpps, 100.00%% done\r' >&2
+  printf 'open tcp 443 192.0.2.1 1720000002\n'
+  exit 0
+fi
+trap 'printf "seed = 777777\nresume-index = 4242\n" > paused.conf; exit 0' INT
+printf 'open tcp 80 192.0.2.1 1720000001\n'
+printf 'rate: 120.00-kpps, 35.00%% done\r' >&2
+printf '%s' "$$" > "$0.pid"
+while true; do sleep 1; done
+"#,
+        );
+        let store = crate::storage::StateStore::open(db_path.clone()).unwrap();
+        let scan_key = "resume-test-key".to_owned();
+        let mut journal =
+            crate::journal::ScanJournal::open(&store, "origin", scan_key.clone()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let preserve = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(RwLock::new(None));
+        let target = TargetParams {
+            ip: "192.0.2.0/24".into(),
+            port: "80,443".into(),
+            rate: 1000,
+            address_family: "ipv4".into(),
+        };
+        let cancel_trigger = cancel.clone();
+        let pid_path = scanner.path.with_extension("pid");
+        let trigger = tokio::spawn(async move {
+            for _ in 0..200 {
+                if pid_path.exists() {
+                    sleep(Duration::from_millis(80)).await;
+                    cancel_trigger.store(true, Ordering::Relaxed);
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        });
+        let first = run_with_options(
+            scanner.path.to_str().unwrap(),
+            &standard_config(),
+            &target,
+            MasscanRunOptions {
+                work_dir: Some(&work_dir),
+                seed: Some(777777),
+                resume_index: 0,
+                estimated_packets: 10_000,
+                initial_ports: Vec::new(),
+                initial_chunk: 1,
+                initial_elapsed_ms: 0,
+                preserve_resume: Some(preserve),
+                live_progress: Some(progress.clone()),
+            },
+            Some(&mut journal),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        trigger.await.unwrap();
+        assert!(matches!(first, ResumableEngineOutcome::Cancelled));
+
+        let loaded = store.load_checkpoint("origin", &scan_key).unwrap().unwrap();
+        assert_eq!(loaded.masscan_seed, Some(777777));
+        assert_eq!(loaded.masscan_resume_index, 4242);
+        assert_eq!(loaded.observations.len(), 1);
+
+        let initial_ports = loaded
+            .observations
+            .into_iter()
+            .filter_map(|o| match o {
+                ScanObservation::Port(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let mut journal2 = crate::journal::ScanJournal::open(&store, "origin", scan_key).unwrap();
+        let second = run_with_options(
+            scanner.path.to_str().unwrap(),
+            &standard_config(),
+            &target,
+            MasscanRunOptions {
+                work_dir: Some(&work_dir),
+                seed: loaded.masscan_seed,
+                resume_index: loaded.masscan_resume_index,
+                estimated_packets: 10_000,
+                initial_ports,
+                initial_chunk: loaded.chunk + 1,
+                initial_elapsed_ms: loaded.elapsed_ms,
+                preserve_resume: None,
+                live_progress: Some(progress),
+            },
+            Some(&mut journal2),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let ResumableEngineOutcome::Completed(ports, telemetry) = second else {
+            panic!("resumed scan must complete");
+        };
+        assert_eq!(ports.len(), 2);
+        assert!(ports.iter().any(|p| p.port == 80));
+        assert!(ports.iter().any(|p| p.port == 443));
+        assert!(telemetry.peak_pps >= 120_000.0);
+        assert!(!work_dir.exists());
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite3.lock"));
     }
 }

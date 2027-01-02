@@ -12,7 +12,7 @@ pub(crate) use observation::{
     DnsAnswer, DnsObservation, DnsQuestion, DomainEndpointObservation, PortObservation,
     ScanObservation, ServiceObservation, VulnerabilityObservation,
 };
-pub(crate) use orchestrator::{ScanOutcome, ScanRuntimeConfig, run_scan};
+pub(crate) use orchestrator::{MasscanResumeContext, ScanOutcome, ScanRuntimeConfig, run_scan};
 pub(crate) use plan::{ScanCapabilities, ScanPlan};
 
 pub(crate) const MAX_SERVICE_PROBES: usize = detection::ProbeKind::AUTOMATIC_PROBE_COUNT;

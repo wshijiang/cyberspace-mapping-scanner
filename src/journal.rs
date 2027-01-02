@@ -5,6 +5,10 @@ pub(crate) struct Checkpoint {
     pub(crate) stage: usize,
     pub(crate) chunk: usize,
     pub(crate) elapsed_ms: u64,
+    #[serde(default)]
+    pub(crate) masscan_seed: Option<u64>,
+    #[serde(default)]
+    pub(crate) masscan_resume_index: u64,
     pub(crate) observations: Vec<ScanObservation>,
 }
 
@@ -84,6 +88,34 @@ impl<'a> ScanJournal<'a> {
         self.state.stage = stage;
         self.state.chunk = chunk;
         self.state.elapsed_ms = elapsed_ms;
+        Ok(())
+    }
+
+    pub(crate) fn save_masscan_progress(
+        &mut self,
+        chunk: usize,
+        elapsed_ms: u64,
+        masscan_seed: u64,
+        masscan_resume_index: u64,
+        observations: Option<&[ScanObservation]>,
+    ) -> Result<(), ScannerError> {
+        match self.backend {
+            Backend::Local(store) => store.save_masscan_checkpoint(
+                self.origin,
+                &self.key,
+                chunk,
+                elapsed_ms,
+                masscan_seed,
+                masscan_resume_index,
+                observations,
+            )?,
+            Backend::Remote(sink) => sink.save(0, chunk, elapsed_ms, observations)?,
+        }
+        self.state.stage = 0;
+        self.state.chunk = chunk;
+        self.state.elapsed_ms = elapsed_ms;
+        self.state.masscan_seed = Some(masscan_seed);
+        self.state.masscan_resume_index = masscan_resume_index;
         Ok(())
     }
 }

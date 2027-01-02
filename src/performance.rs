@@ -15,6 +15,12 @@ pub(crate) struct Performance {
     pub(crate) connections: Vec<ConnectionSample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     resolved_targets: Vec<ResolvedTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) port_discovery_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) measured_pps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) estimated_packets: Option<u64>,
 }
 #[derive(Debug, Serialize)]
 struct ResolvedTarget {
@@ -198,6 +204,9 @@ pub(crate) async fn collect(
         elapsed_ms,
         connections,
         resolved_targets,
+        port_discovery_ms: None,
+        measured_pps: None,
+        estimated_packets: None,
     }
 }
 
